@@ -2,7 +2,7 @@
 
 Repository: https://github.com/DadaQuota/designit-team
 
-Quality follow-up: see [TRYON_QUALITY_UPDATE.md](TRYON_QUALITY_UPDATE.md) for the new update package, installation and known limitations.
+Current update: see [TRYON_TABS_UPDATE.md](TRYON_TABS_UPDATE.md) for home-page entry points, Live/Photo tabs, the single-surface renderer, installation and current limits. This document describes the earlier live implementation.
 
 Original live branch: `feature/live-mesh-tryon`, based on the team's combined `integration/tryon-demo` branch. This update changes Studio's garment fitting for both camera and photo mode. Necklace and earring fitting retain their existing renderer. The earlier `/overlay-warp` photo experiment is also retained.
 

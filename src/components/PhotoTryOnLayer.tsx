@@ -83,12 +83,19 @@ export default function PhotoTryOnLayer({ photo, kind }: { photo: HTMLImageEleme
   }, [photo, kind, details]);
 
   useEffect(() => {
-    const context = canvasRef.current?.getContext("2d");
-    if (!context || !layer) return;
+    const canvas = canvasRef.current, context = canvas?.getContext("2d");
+    if (!context || !canvas || !layer) return;
     const pixels = context.createImageData(layer.width, layer.height);
     pixels.data.set(layer.data);
-    context.putImageData(pixels, 0, 0);
-  }, [layer]);
+    if (kind === "arms") {
+      const scale = Math.min(1, 3840 / Math.max(photo.naturalWidth, photo.naturalHeight));
+      canvas.width = Math.round(photo.naturalWidth * scale); canvas.height = Math.round(photo.naturalHeight * scale);
+      const matte = document.createElement("canvas"); matte.width = layer.width; matte.height = layer.height;
+      matte.getContext("2d")?.putImageData(pixels, 0, 0);
+      context.drawImage(photo, 0, 0, canvas.width, canvas.height); context.globalCompositeOperation = "destination-in";
+      context.drawImage(matte, 0, 0, canvas.width, canvas.height); context.globalCompositeOperation = "source-over";
+    } else context.putImageData(pixels, 0, 0);
+  }, [layer, kind, photo]);
 
   return layer ? (
     <canvas
@@ -96,6 +103,7 @@ export default function PhotoTryOnLayer({ photo, kind }: { photo: HTMLImageEleme
       width={layer.width}
       height={layer.height}
       aria-hidden="true"
+      data-photo-layer={kind}
       style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: details.zIndex }}
     />
   ) : message ? (

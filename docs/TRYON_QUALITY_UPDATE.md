@@ -1,5 +1,7 @@
 # Try-on quality and collar update
 
+Superseded by [TRYON_TABS_UPDATE.md](TRYON_TABS_UPDATE.md), which replaces the multi-panel renderer and adds home-page buttons and Live/Photo tabs. The instructions below describe the earlier quality package.
+
 Repository: https://github.com/DadaQuota/designit-team
 
 New local branch: `fix/tryon-quality-collar`, based on `feature/live-mesh-tryon`. Nothing has been pushed automatically. This update includes the previous live implementation and the combined photo-demo history.

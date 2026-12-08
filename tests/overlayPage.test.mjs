@@ -11,7 +11,7 @@ import * as THREE from "three";
 // Render the real page's initial state. The painter is not open in this state;
 // substituting its module keeps this test independent of model/browser downloads.
 const require = createRequire(import.meta.url);
-const source = readFileSync(new URL("../app/overlay-warp/page.tsx", import.meta.url), "utf8");
+const source = readFileSync(new URL("../src/components/PhotoGarmentTryOn.tsx", import.meta.url), "utf8");
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
 });
@@ -61,6 +61,6 @@ test("placement and warp controls remain disabled until images are loaded", () =
 
 test("one disabled control covers shirt cleanup and arm layering until images are loaded", () => {
   assert.equal([...html.matchAll(/<input type="checkbox" disabled="" aria-describedby="photo-layers-help"/g)].length, 1);
-  assert.match(html, /Clean up original shirt and keep crossed arms in front/);
+  assert.match(html, /Experimental shirt cleanup and crossed-arm layering/);
   assert.match(html, /Upload a real person photo and load a garment to enable shirt cleanup and arm layering/);
 });

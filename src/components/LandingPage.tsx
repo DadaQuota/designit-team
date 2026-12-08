@@ -159,6 +159,10 @@ export default function LandingPage() {
                 See how it works
               </a>
             </div>
+            <div className="mt-4 flex flex-wrap gap-3" aria-label="Try on a garment">
+              <Link href="/tryon?mode=live" className="inline-flex min-h-11 items-center gap-2 rounded-full bg-[#0f1a3a] px-5 py-3 text-[10px] font-black uppercase tracking-[0.16em] text-[#f3d98b] transition-colors hover:bg-[#24365b] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#a37625]"><Camera size={14} aria-hidden />Live Try-On</Link>
+              <Link href="/tryon?mode=photo" className="inline-flex min-h-11 items-center gap-2 rounded-full border border-[#a37625]/60 bg-white px-5 py-3 text-[10px] font-black uppercase tracking-[0.16em] text-[#0f1a3a] transition-colors hover:bg-[#faf6ec] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#a37625]"><ScanSearch size={14} aria-hidden />Photo Try-On</Link>
+            </div>
             <ul className="mt-6 flex flex-wrap gap-x-5 gap-y-2 text-[10px] font-bold uppercase tracking-[0.2em] text-slate-500">
               {["Free", "No sign-up", "Nothing to install"].map((item) => (
                 <li key={item} className="flex items-center gap-2">

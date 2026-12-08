@@ -1,6 +1,15 @@
 import type { GarmentKind } from "./schema";
 import type { PreparedGarment } from "./garmentCv";
 
+export function copyPaintedOpenings(parts: Uint8ClampedArray): Uint8Array | null {
+  const mask = new Uint8Array(parts.length / 4); let count = 0;
+  for (let i = 0; i < mask.length; i++) {
+    const j = i * 4;
+    if (parts[j] > 220 && parts[j + 1] < 40 && parts[j + 2] > 220 && parts[j + 3] >= 64) { mask[i] = 1; count++; }
+  }
+  return count ? mask : null;
+}
+
 export function loadImage(src: string, signal?: AbortSignal): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const image = new Image();
@@ -28,6 +37,7 @@ export async function prepareGarmentAsset(src: string, maskSrc: string | null, k
   if (!context) throw new Error("A 2D canvas is required for garment preparation.");
   context.drawImage(image, 0, 0, width, height);
   const rgba = context.getImageData(0, 0, width, height).data;
+  const sourceHasAlpha = rgba.some((value, index) => index % 4 === 3 && value < 64);
   let parts: Uint8ClampedArray | undefined;
   if (maskSrc) {
     const mask = await loadImage(maskSrc, signal);
@@ -36,6 +46,9 @@ export async function prepareGarmentAsset(src: string, maskSrc: string | null, k
     parts = context.getImageData(0, 0, width, height).data;
   }
   if (signal.aborted) throw new Error("Garment preparation cancelled.");
+  // The worker takes ownership of parts.buffer. Keep intentional openings in an independent buffer
+  // BEFORE transfer; consulting the detached source mask in onmessage breaks every saved-mask import.
+  const openings = sourceHasAlpha && parts ? copyPaintedOpenings(parts) : null;
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./garment.worker.ts", import.meta.url), { type: "module" });
     const finish = () => { clearTimeout(timeout); signal.removeEventListener("abort", abort); worker.terminate(); };
@@ -49,18 +62,28 @@ export async function prepareGarmentAsset(src: string, maskSrc: string | null, k
         try {
           const result = event.data.result;
           // Keep color detail separate from the 1024px mask/geometry analysis. Do not upscale a low-res
-          // worker image and call it HD: resample the original source image itself up to 2048px.
-          const textureScale = Math.min(1, 2048 / Math.max(image.naturalWidth, image.naturalHeight));
+          // worker image and call it HD: resample the original source image itself up to 4096px.
+          const textureScale = Math.min(1, 4096 / Math.max(image.naturalWidth, image.naturalHeight));
           const tw = Math.round(image.naturalWidth * textureScale), th = Math.round(image.naturalHeight * textureScale);
           const texture = document.createElement("canvas"); texture.width = tw; texture.height = th;
           const tc = texture.getContext("2d", { willReadFrequently: true });
           if (!tc) throw new Error("Could not preserve the full-resolution garment texture.");
           tc.drawImage(image, 0, 0, tw, th);
+          if (!sourceHasAlpha) {
+            // Refine only an opaque source's cutout. Transparent PNGs keep their original fine alpha
+            // and detached details instead of inheriting the analysis mask's 1024px component filter.
+            const maskPixels = context.createImageData(width, height); maskPixels.data.set(result.rgba);
+            context.putImageData(maskPixels, 0, 0);
+            tc.globalCompositeOperation = "destination-in"; tc.imageSmoothingEnabled = true;
+            tc.drawImage(canvas, 0, 0, tw, th); tc.globalCompositeOperation = "source-over";
+          }
           const pixels = tc.getImageData(0, 0, tw, th);
-          for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
-            const mx = Math.min(width - 1, Math.floor((x + 0.5) * width / tw)), my = Math.min(height - 1, Math.floor((y + 0.5) * height / th));
-            const alpha = result.rgba[(my * width + mx) * 4 + 3];
-            if (!alpha) pixels.data[(y * tw + x) * 4 + 3] = 0;
+          if (openings) {
+            // An explicitly painted opening is intentional, unlike an automatically guessed curve.
+            for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+              const j = Math.min(height - 1, Math.floor(y * height / th)) * width + Math.min(width - 1, Math.floor(x * width / tw));
+              if (openings[j]) pixels.data[(y * tw + x) * 4 + 3] = 0;
+            }
           }
           result.texture = { width: tw, height: th, rgba: pixels.data };
           resolve(result);

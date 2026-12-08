@@ -5,6 +5,9 @@ import {applyNeckOpening,necklineY,measureBodyNeck} from '../src/tryon/neck.ts';
 import {foregroundAlpha,OCCLUSION,occlusionLabels} from '../src/tryon/occlusion.ts';
 import {fitMesh,fabricVertexWeights} from '../src/tryon/meshFit.ts';
 import {waistWithoutArms} from '../src/tryon/bodyMeasurements.ts';
+import {fitGarmentSurface,visibleFabricTriangles} from '../src/tryon/surface.ts';
+import * as THREE from 'three';
+import {copyPaintedOpenings} from '../src/tryon/garmentAsset.ts';
 
 function person(){
  const width=200,height=300,pose=Array.from({length:33},()=>({x:0,y:0,visibility:0,z:0}));
@@ -71,11 +74,11 @@ test('front collar fabric wins over neck pixels below the measured opening',()=>
  for(let i=0;i<4;i++)regions.set([0,0,255,255],i*4);
  // At x=.5, bottom row is below the neck opening.
  const out=foregroundAlpha(labels,1,4,regions,1,4,p.body,g,DEFAULT_FIT);
- assert.equal(out[15],0);assert.equal(out[3],255);
+ assert.equal(out[15],0);assert.equal(out[3],0);
 });
 
 test('semantic masks reject uncertain pixels and limbs known to be behind the torso',()=>{
- const p=person(),i=120*200+100;
+ const p=person(),i=40*200+100;
  p.human[i]=3;p.image.data.set([100,80,60,255],i*4);
  assert.equal(occlusionLabels(p,p.body,p.confidence)[i],OCCLUSION.FACE);
  p.confidence[i]=10;
@@ -143,4 +146,39 @@ test('transparent vertices just outside a sleeve inherit its panel instead of te
  const fit=fabricVertexWeights(g,parts,new Float32Array([.08,.7,.12,.7,.46,.7]));
  assert.deepEqual([...fit.regions],[1,1,0]);
  assert.ok(fit.weights[0]>.8&&fit.weights[1]>.8);
+});
+
+test('the assembled visible surface cannot invert at part boundaries even with crossing arms and depth',()=>{
+ const g=garment();g.sleeves={left:{shoulder:g.upper.left,cuff:{x:.05,y:.45}},right:{shoulder:g.upper.right,cuff:{x:.95,y:.45}}};
+ const parts=new Uint8ClampedArray(200*300*4);
+ for(let y=30;y<285;y++)for(let x=10;x<190;x++)parts.set(x<60||x>140?[255,0,0,255]:[0,255,0,255],(y*200+x)*4);
+ const geometry=new THREE.PlaneGeometry(1,1,80,96),uv=geometry.attributes.uv.array,indices=geometry.index.array;
+ const active=visibleFabricTriangles(g,parts,uv,indices);
+ const area=(v,a,b,c)=>(v[b*3]-v[a*3])*(v[c*3+1]-v[a*3+1])-(v[b*3+1]-v[a*3+1])*(v[c*3]-v[a*3]);
+ for(const[x,y,z]of[[.1,.5,-.3],[.8,.2,-.2],[.5,.4,.3]]){
+  const p=person();p.body.pose[14]={x,y,z,visibility:.99};p.body.pose[16]={x:.9,y:.3,z:-.4,visibility:.99};
+  const baseline=fitMesh({...g,neckline:null},p.body,uv,indices,parts,DEFAULT_FIT,'body');
+  const fit=fitGarmentSurface(g,p.body,uv,indices,parts,DEFAULT_FIT);
+  assert.ok(!('reason'in fit)&&!('reason'in baseline));assert.ok([...fit.vertices].every(Number.isFinite));
+  for(let i=0;i<active.length;i+=3){const[a,b,c]=active.slice(i,i+3);assert.ok(area(fit.vertices,a,b,c)/area(baseline.vertices,a,b,c)>=.039);}
+ }
+ geometry.dispose();
+});
+
+test('stable foreground layering cannot erase torso fabric with a forearm or neck estimate',()=>{
+ const p=person(),g=garment(),labels=new Uint8Array([OCCLUSION.FOREARM,OCCLUSION.NECK,OCCLUSION.HAND,OCCLUSION.HAIR]);
+ const regions=new Uint8ClampedArray(16);for(let i=0;i<4;i++)regions.set([0,255,0,255],i*4);
+ const matte=foregroundAlpha(labels,4,1,regions,4,1,p.body,g,DEFAULT_FIT,'hands');
+ assert.deepEqual([matte[3],matte[7],matte[11],matte[15]],[0,0,255,255]);
+ const bad=120*200+100;p.human[bad]=1;
+ assert.equal(occlusionLabels(p,p.body,p.confidence)[bad],OCCLUSION.NONE);
+});
+
+test('explicit openings remain readable after the saved region mask is transferred to the worker',()=>{
+ const parts=new Uint8ClampedArray([255,0,255,255,0,255,0,255]);
+ const openings=copyPaintedOpenings(parts);
+ structuredClone(parts,{transfer:[parts.buffer]});
+ assert.equal(parts.byteLength,0);
+ assert.deepEqual([...openings],[1,0]);
+ assert.equal(copyPaintedOpenings(new Uint8ClampedArray([0,255,0,255])),null);
 });
