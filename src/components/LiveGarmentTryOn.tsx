@@ -1,6 +1,5 @@
 "use client";
-/* eslint-disable @next/next/no-img-element -- Local media and pixel-aligned calibration previews. */
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
 import GarmentPartPainter from "./GarmentPartPainter";
 import GarmentAnchorEditor from "./GarmentAnchorEditor";
 import PhotoTryOnLayer from "./PhotoTryOnLayer";
@@ -9,6 +8,8 @@ import { GarmentMeshRenderer } from "../tryon/meshRenderer";
 import { downloadJson, downloadPixels, loadImage, prepareGarmentAsset } from "../tryon/garmentAsset";
 import { DEFAULT_FIT, defaultHem, readBodyJson, readGarmentProfile, type BodyFrame, type FitSettings, type GarmentKind, type GarmentProfile, type HemTarget } from "../tryon/schema";
 import type { PreparedGarment } from "../tryon/garmentCv";
+import { captureDisplayFrame, composeForeground, type DisplayFrame } from "../tryon/frameComposite";
+import { applyNeckOpening } from "../tryon/neck";
 
 type Source = "webcam" | "photo" | "video";
 type Asset = { src: string; name: string };
@@ -57,7 +58,11 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
   const [cleanup, setCleanup] = useState(false);
   const [latency, setLatency] = useState<number | null>(null);
   const [backend, setBackend] = useState<"CPU" | "GPU" | null>(null);
+  const [videoTime, setVideoTime] = useState(0);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [videoPlaying, setVideoPlaying] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const matchedRef = useRef<HTMLCanvasElement>(null);
   const mountRef = useRef<HTMLDivElement>(null);
   const foregroundRef = useRef<HTMLCanvasElement>(null);
   const debugRef = useRef<HTMLCanvasElement>(null);
@@ -72,8 +77,18 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
   const mediaRevisionRef = useRef(0);
   const urlsRef = useRef(new Set<string>());
   const latestSourceRef = useRef(source);
+  const profileRef = useRef(profile);
+  const displayFrameRef = useRef<DisplayFrame | null>(null);
+
+  const refreshForeground = useCallback(() => {
+    const display = displayFrameRef.current, renderer = rendererRef.current, canvas = foregroundRef.current, garmentProfile = profileRef.current;
+    if (!display || !renderer || !canvas || !garmentProfile) { clearCanvas(canvas); return; }
+    renderer.tick(performance.now());
+    composeForeground(display, renderer, canvas, garmentProfile, settingsRef.current);
+  }, []);
 
   useEffect(() => { settingsRef.current = settings; }, [settings]);
+  useEffect(() => { profileRef.current = profile; }, [profile]);
   useEffect(() => {
     latestSourceRef.current = source;
     cameraRequestRef.current++;
@@ -84,7 +99,7 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
     }
     jsonRequestRef.current++;
     setManualFrame(null); setError(null); setLastFrame(null); bodyRef.current = null; rendererRef.current?.clear();
-    clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
+    displayFrameRef.current = null; clearCanvas(matchedRef.current); clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
   }, [source]);
 
   useEffect(() => {
@@ -112,7 +127,10 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
     return () => { cancelAnimationFrame(raf); renderer.canvas.removeEventListener("webglcontextlost", lost); renderer.dispose(); if (rendererRef.current === renderer) rendererRef.current = null; };
   }, [rendererEpoch]);
 
-  useEffect(() => { rendererRef.current?.resize(Math.min(960, size.width), Math.round(Math.min(960, size.width) * size.height / size.width)); }, [size, rendererEpoch]);
+  useEffect(() => {
+    const scale = Math.min(1, 1920 / Math.max(size.width, size.height));
+    rendererRef.current?.resize(Math.round(size.width * scale), Math.round(size.height * scale));
+  }, [size, rendererEpoch]);
   useEffect(() => { if (rendererRef.current) rendererRef.current.wireframe = grid; }, [grid, rendererEpoch]);
   useEffect(() => {
     if (!garmentSrc) return;
@@ -136,26 +154,33 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
   useEffect(() => {
     const renderer = rendererRef.current;
     if (renderer && prepared && profile) {
-      renderer.setGarment(profile, prepared.rgba, prepared.parts);
+      renderer.setGarment(profile, prepared.texture?.rgba ?? prepared.rgba, prepared.parts, prepared.texture ?? profile.image);
       if (bodyRef.current) setStatus(renderer.setBody(bodyRef.current, settingsRef.current, expiryRef.current));
+      refreshForeground();
     }
-  }, [prepared, profile, rendererEpoch]); // Settings have their own effect; they must not rebuild textures.
+  }, [prepared, profile, rendererEpoch, refreshForeground]); // Settings have their own effect; they must not rebuild textures.
   useEffect(() => {
     const renderer = rendererRef.current;
     if (renderer && bodyRef.current) setStatus(renderer.setBody(bodyRef.current, settings, expiryRef.current));
-  }, [settings]);
+    refreshForeground();
+  }, [settings, refreshForeground]);
 
   useEffect(() => {
     bodyRef.current = null; setLastFrame(null); setLatency(null); setBackend(null); rendererRef.current?.clear();
-    clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
+    clearCanvas(foregroundRef.current); clearCanvas(debugRef.current); clearCanvas(matchedRef.current); displayFrameRef.current = null;
     const media = source === "photo" ? photo?.image : videoRef.current;
     if (!media || (source === "webcam" && !cameraActive) || (source === "video" && !clip)) {
       setStatus(source === "webcam" ? "Start the camera when you are ready." : source === "photo" ? "Upload a person photo." : "Upload a video, then press Play.");
       return;
     }
     if (source === "photo" && manualFrame) {
+      const snapshot = captureDisplayFrame(photo!.image);
+      const output = matchedRef.current;
+      if (output) { output.width = snapshot.width; output.height = snapshot.height; output.getContext("2d")?.drawImage(snapshot, 0, 0); }
+      displayFrameRef.current = { source: snapshot, body: manualFrame, labels: null };
       bodyRef.current = manualFrame; expiryRef.current = Infinity; setLastFrame(manualFrame);
       setStatus(rendererRef.current?.setBody(manualFrame, settingsRef.current, Infinity) ?? "Body JSON loaded.");
+      refreshForeground();
       return;
     }
     let alive = true, failed = false, received = false, raf = 0, lastCapture = -Infinity, lastVideoTime = -1, photoDone = false;
@@ -178,7 +203,12 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
       const ratio = Math.min(1, resolution / Math.max(width, height));
       capture.width = Math.max(1, Math.round(width * ratio)); capture.height = Math.max(1, Math.round(height * ratio));
       try {
-        ctx.drawImage(media, 0, 0, capture.width, capture.height);
+        const snapshot = captureDisplayFrame(media);
+        if (!received && !rendererRef.current?.hasFit && matchedRef.current) {
+          matchedRef.current.width = snapshot.width; matchedRef.current.height = snapshot.height;
+          matchedRef.current.getContext("2d")?.drawImage(snapshot, 0, 0);
+        }
+        ctx.drawImage(snapshot, 0, 0, capture.width, capture.height);
         const revision = mediaRevisionRef.current;
         const request = tracker.analyze(ctx.getImageData(0, 0, capture.width, capture.height), now, revision !== lastSubmittedRevision);
         if (!request) return;
@@ -190,19 +220,18 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
           if (!alive || revision !== mediaRevisionRef.current) return;
           setError(null); setLatency(result.elapsedMs); setBackend(result.backend);
           const paused = source === "photo" || (source === "video" && videoRef.current?.paused);
-          const expiry = paused ? Infinity : result.frame.timestampMs + Math.min(2000, Math.max(900, result.elapsedMs * 2 + 200));
-          if (!paused && performance.now() > expiry) { rendererRef.current?.clear(); setStatus("Models loaded. Waiting for a fresh video frame…"); return; }
+          const expiry = paused ? Infinity : performance.now() + Math.min(6000, Math.max(1500, result.elapsedMs * 3));
           received = true;
+          const matched = matchedRef.current;
+          if (matched) {
+            if (matched.width !== snapshot.width || matched.height !== snapshot.height) { matched.width = snapshot.width; matched.height = snapshot.height; }
+            matched.getContext("2d")?.drawImage(snapshot, 0, 0);
+          }
+          displayFrameRef.current = { source: snapshot, body: result.frame, labels: result.occlusion };
           bodyRef.current = result.frame; expiryRef.current = expiry; setLastFrame(result.frame);
           const message = rendererRef.current?.setBody(result.frame, settingsRef.current, expiry) ?? "Waiting for the renderer.";
           setStatus(message);
-          const canvas = foregroundRef.current, context = canvas?.getContext("2d");
-          if (canvas && context) {
-            canvas.width = result.frame.image.width; canvas.height = result.frame.image.height;
-            if (rendererRef.current?.hasFit) {
-              const pixels = context.createImageData(canvas.width, canvas.height); pixels.data.set(result.foreground); context.putImageData(pixels, 0, 0);
-            } else context.clearRect(0, 0, canvas.width, canvas.height);
-          }
+          refreshForeground();
         }).catch((reason) => {
           if (!alive) return;
           failed = true; rendererRef.current?.clear(); clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
@@ -215,7 +244,7 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
     setStatus("Loading persistent body-tracking models…");
     raf = requestAnimationFrame(run);
     return () => { alive = false; cancelAnimationFrame(raf); tracker.dispose(); };
-  }, [source, photo, clip, cameraActive, resolution, trackingEpoch, manualFrame]);
+  }, [source, photo, clip, cameraActive, resolution, trackingEpoch, manualFrame, refreshForeground]);
 
   useEffect(() => {
     const canvas = debugRef.current, ctx = canvas?.getContext("2d");
@@ -243,7 +272,7 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
     const request = ++cameraRequestRef.current;
     setCameraStarting(true); setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } } });
       if (request !== cameraRequestRef.current || latestSourceRef.current !== "webcam") { stream.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = stream;
       const video = videoRef.current;
@@ -302,7 +331,7 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
     <section aria-label="OpenCV and Three.js garment fitting" className="mx-auto w-full max-w-5xl space-y-4 text-stone-900">
       <div className="rounded-xl border border-stone-300 bg-stone-50 p-4">
         <h2 className="text-xl font-semibold">Live garment fitting</h2>
-        <p className="my-2 text-sm">Prepare the garment once, choose a camera, photo or video, then check the body points and fit. This is a 2D fitting preview; frontal poses and clear cutouts work best.</p>
+        <p className="my-2 text-sm">Prepare the garment, then choose a camera, photo or video. The preview pairs each full-resolution person frame with its own fit and body mask. A shallow curved mesh and calibrated neckline improve the front view; this is not a reconstructed 3D garment.</p>
         <div className="flex flex-wrap items-end gap-4">
           <label>Person source<select aria-label="Person source" className={input} value={source} onChange={(event) => { photoRequestRef.current++; setSource(event.target.value as Source); }}>
             <option value="webcam">Live camera</option><option value="photo">Photo</option><option value="video">Video file</option>
@@ -341,17 +370,21 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
       {error && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-red-900">{error}</p>}
       {renderError && <div role="alert" className="rounded-lg border border-red-300 p-3"><p>{renderError}</p><button className={action} onClick={() => setRendererEpoch((n) => n + 1)}>Retry renderer</button></div>}
       <p role="status" aria-live="polite" className="rounded-lg bg-stone-100 p-3">{status}{latency !== null && ` · ${backend ?? "Body"} analysis ${Math.round(latency)}ms/frame (mesh rendering runs independently).`}</p>
+      <p className="text-sm text-stone-700">Source {size.width} × {size.height}px · Analysis {lastFrame ? `${lastFrame.image.width} × ${lastFrame.image.height}px` : "waiting"} · Garment texture {prepared?.texture ? `${prepared.texture.width} × ${prepared.texture.height}px` : "waiting"}. The analysis size controls detection speed, not visible person detail. Video preview updates when each matched analysis finishes.</p>
 
       <div className="relative mx-auto w-full overflow-hidden rounded-xl bg-stone-200" style={{ maxWidth: 960, aspectRatio: `${size.width}/${size.height}` }}>
         <div className="absolute inset-0" style={{ transform: mirror ? "scaleX(-1)" : undefined }}>
-          {source === "photo" && photo && <img alt="Person photo used for fitting" src={photo.image.src} className="absolute inset-0 h-full w-full" />}
-          <video ref={videoRef} muted={source === "webcam"} playsInline controls={source === "video"} loop={source === "video"} src={source === "video" ? clip?.src : undefined}
+          <canvas ref={matchedRef} data-testid="matched-source-frame" aria-label="Full-resolution person frame synchronized with the garment" className="absolute inset-0 h-full w-full" />
+          <video ref={videoRef} muted={source === "webcam"} playsInline loop={source === "video"} src={source === "video" ? clip?.src : undefined}
             aria-label={source === "webcam" ? "Live camera feed" : "Uploaded person video"}
-            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: source === "photo" ? "none" : "block" }}
+            style={{ display: "none" }}
             onLoadedMetadata={(event) => { const v = event.currentTarget; if (v.videoWidth) setSize({ width: v.videoWidth, height: v.videoHeight }); }}
             onResize={(event) => { const v = event.currentTarget; if (v.videoWidth) { setSize({ width: v.videoWidth, height: v.videoHeight }); mediaRevisionRef.current++; rendererRef.current?.clear(); } }}
-            onSeeking={() => { if (source === "video") { mediaRevisionRef.current++; bodyRef.current = null; setLastFrame(null); rendererRef.current?.clear(); clearCanvas(foregroundRef.current); clearCanvas(debugRef.current); } }}
-            onPause={() => { if (source === "video" && bodyRef.current) { expiryRef.current = Infinity; rendererRef.current?.setBody(bodyRef.current, settingsRef.current, Infinity); } }}
+            onSeeking={() => { if (source === "video") { mediaRevisionRef.current++; bodyRef.current = null; setLastFrame(null); setStatus("Seeking to a new frame…"); rendererRef.current?.clear(); clearCanvas(matchedRef.current); clearCanvas(foregroundRef.current); clearCanvas(debugRef.current); } }}
+            onTimeUpdate={(event) => { if (source === "video") setVideoTime(event.currentTarget.currentTime); }}
+            onDurationChange={(event) => setVideoDuration(Number.isFinite(event.currentTarget.duration) ? event.currentTarget.duration : 0)}
+            onPlay={() => setVideoPlaying(true)}
+            onPause={() => { setVideoPlaying(false); if (source === "video" && bodyRef.current) { expiryRef.current = Infinity; rendererRef.current?.setBody(bodyRef.current, settingsRef.current, Infinity); } }}
             onError={() => { if (source === "video") setError("This video could not be decoded. Try an MP4/H.264 or WebM file supported by your browser."); }} />
           {source === "photo" && photo && cleanup && <PhotoTryOnLayer photo={photo.image} kind="shirtCleanup" />}
           <div ref={mountRef} data-testid="live-garment-mesh" className="pointer-events-none absolute inset-0 z-[2]" />
@@ -366,11 +399,22 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
         <label><input type="checkbox" checked={occlusion} onChange={(event) => setOcclusion(event.target.checked)} /> Keep visible hands and face in front</label>
         {source === "photo" && <label><input type="checkbox" checked={cleanup} onChange={(event) => setCleanup(event.target.checked)} /> Experimental original-shirt cleanup</label>}
       </div>
-      {source === "video" && <p className="text-sm">Turn off mirroring to use the video controls normally. Seeking and looping reset the tracker so old landmarks cannot attach to a new frame.</p>}
+      {source === "video" && clip && <div className="flex flex-wrap items-center gap-3 rounded-lg border p-3">
+        <button className={action} type="button" onClick={() => {
+          const video = videoRef.current; if (!video) return;
+          if (video.paused) void video.play().catch(() => setError("Video playback could not start. Check its format and retry.")); else video.pause();
+        }}>{videoPlaying ? "Pause video" : "Play video"}</button>
+        <label className="flex-1">Video position<input aria-label="Video position" className="block w-full" type="range" min={0} max={Math.max(0.01, videoDuration)} step={0.01} value={Math.min(videoTime, Math.max(0.01, videoDuration))} onChange={(event) => { if (videoRef.current) videoRef.current.currentTime = Number(event.target.value); }} /></label>
+        <span>{videoTime.toFixed(1)} / {videoDuration.toFixed(1)}s</span>
+      </div>}
       <fieldset className="grid gap-3 rounded-xl border border-stone-300 p-4 sm:grid-cols-2" disabled={!profile}>
         <legend className="px-2 font-semibold">Fit adjustments</legend>
         {([['scale', 'Overall size', 0.5, 1.7], ['length', 'Garment length', 0.5, 1.7], ['ease', 'Width / ease', 0.8, 1.6], ['offsetX', 'Horizontal offset', -0.3, 0.3], ['offsetY', 'Vertical offset', -0.3, 0.3]] as const).map(([key, label, min, max]) => <label key={key}>{label}: {settings[key].toFixed(2)}<input className="block w-full" type="range" min={min} max={max} step={0.01} value={settings[key]} onChange={(event) => update(key, Number(event.target.value))} /></label>)}
         <label>Hem target<select aria-label="Hem target" className={input} value={settings.hemTarget} onChange={(event) => update("hemTarget", event.target.value as HemTarget)}><option value="hip">Hips / top length</option><option value="knee">Knees</option><option value="ankle">Ankles</option></select></label>
+        {(kind === "top" || kind === "dress") && <>
+          <label>Neck opening ease: {(settings.neckEase ?? 1.08).toFixed(2)}<input className="block w-full" type="range" min={0.7} max={1.8} step={0.01} value={settings.neckEase ?? 1.08} onChange={(event) => update("neckEase", Number(event.target.value))} /></label>
+          <label>Collar depth: {(settings.collarDepth ?? 0.65).toFixed(2)}<input className="block w-full" type="range" min={0} max={1.2} step={0.01} value={settings.collarDepth ?? 0.65} onChange={(event) => update("collarDepth", Number(event.target.value))} /></label>
+        </>}
         <button className={action} type="button" onClick={() => setSettings({ ...DEFAULT_FIT, hemTarget: defaultHem(kind) })}>Reset fit adjustments</button>
       </fieldset>
       {profile && prepared && <GarmentAnchorEditor profile={profile} preview={prepared.preview} onChange={setProfile} />}
@@ -378,7 +422,10 @@ export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webc
         <p className="my-2 text-sm">The worker sends versioned body-frame JSON directly to the mesh. Downloads preserve the same unmirrored coordinates. Import only JSON from the matching photo/garment and crop.</p>
         <div className="flex flex-wrap gap-3"><button className={action} disabled={!lastFrame} onClick={() => lastFrame && downloadJson(lastFrame, "body-frame.json")}>Download body JSON</button><button className={action} disabled={!profile} onClick={() => profile && downloadJson(profile, "garment-anchors.json")}>Download garment JSON</button>
           <button className={action} disabled={!prepared} onClick={() => prepared && downloadPixels(prepared.parts, prepared.profile.image.width, prepared.profile.image.height, "garment-regions.png")}>Download region mask</button>
-          <button className={action} disabled={!prepared} onClick={() => prepared && downloadPixels(prepared.rgba, prepared.profile.image.width, prepared.profile.image.height, "garment-cutout.png")}>Download cutout PNG</button>
+          <button className={action} disabled={!prepared} onClick={() => {
+            if (!prepared || !profile) return; const texture = prepared.texture ?? { ...profile.image, rgba: prepared.rgba };
+            downloadPixels(applyNeckOpening(texture.rgba, texture.width, texture.height, profile.neckline), texture.width, texture.height, "garment-cutout.png");
+          }}>Download cutout PNG</button>
         </div>
         <label className="my-3 block">Import body JSON (photo only)<input aria-label="Import body JSON" className={input} type="file" accept=".json,application/json" disabled={source !== "photo" || !photo} onChange={fileChange((file) => void importJson(file, "body"))} /></label>
         <label className="my-3 block">Import garment JSON<input aria-label="Import garment JSON" className={input} type="file" accept=".json,application/json" disabled={!prepared} onChange={fileChange((file) => void importJson(file, "garment"))} /></label>

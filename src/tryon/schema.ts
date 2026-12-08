@@ -1,7 +1,13 @@
 import { detectBodyAnchors, type BodyAnchors } from "../cv/bodyAnchors";
 import type { Landmark } from "../lib/photoTryOn";
+import { measureBodyNeck } from "./neck";
+import { waistWithoutArms } from "./bodyMeasurements";
 
 export type Point = { x: number; y: number };
+export type BodyLandmark = Landmark & { z?: number };
+export type Neckline = { left: Point; right: Point; front: Point; curve?: Point[] };
+export type GarmentNeckline = Neckline & { fit?: "neck" | "preserve" };
+export type BodyNeck = Neckline & { confidence: number };
 export type GarmentKind = "top" | "dress" | "skirt" | "pants";
 export type HemTarget = "hip" | "knee" | "ankle";
 export type BodyFrame = {
@@ -12,9 +18,10 @@ export type BodyFrame = {
   image: { width: number; height: number };
   coordinateSpace: "normalized-image-top-left";
   mirrored: false;
-  pose: Landmark[];
+  pose: BodyLandmark[];
   anchors: BodyAnchors | null;
   surfaceShoulders: { left: Point; right: Point } | null;
+  neck?: BodyNeck | null;
 };
 export type GarmentProfile = {
   schema: "designit.garment";
@@ -27,6 +34,7 @@ export type GarmentProfile = {
   hem: { left: Point; right: Point };
   sleeves: { left: { shoulder: Point; cuff: Point } | null; right: { shoulder: Point; cuff: Point } | null };
   crotch: Point | null;
+  neckline?: GarmentNeckline | null;
 };
 export type FitSettings = {
   ease: number;
@@ -35,8 +43,10 @@ export type FitSettings = {
   offsetX: number;
   offsetY: number;
   hemTarget: HemTarget;
+  collarDepth?: number;
+  neckEase?: number;
 };
-export const DEFAULT_FIT: FitSettings = { ease: 1.08, scale: 1, length: 1, offsetX: 0, offsetY: 0, hemTarget: "hip" };
+export const DEFAULT_FIT: FitSettings = { ease: 1.08, scale: 1, length: 1, offsetX: 0, offsetY: 0, hemTarget: "hip", collarDepth: 0.65, neckEase: 1.08 };
 export const defaultHem = (kind: GarmentKind): HemTarget => kind === "top" ? "hip" : kind === "pants" ? "ankle" : "knee";
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const unit = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
@@ -56,12 +66,14 @@ function pair(v: unknown) {
   if (result.right.x - result.left.x < 0.01) throw new Error("Image-left and image-right garment anchors must be distinct and ordered.");
   return result;
 }
-export function makeBodyFrame(pose: Landmark[], width: number, height: number, sequence: number, timestampMs: number, human?: Uint8Array): BodyFrame {
+export function makeBodyFrame(pose: BodyLandmark[], width: number, height: number, sequence: number, timestampMs: number, human?: Uint8Array, confidence?: Uint8Array): BodyFrame {
   const anchors = detectBodyAnchors(pose, width, height, human);
+  if (anchors && human) { const waist = waistWithoutArms(anchors, pose, width, height); anchors.waistLeft = waist.left; anchors.waistRight = waist.right; }
   return {
     schema: "designit.body-frame", version: 1, sequence, timestampMs,
     image: { width, height }, coordinateSpace: "normalized-image-top-left", mirrored: false,
     pose, anchors, surfaceShoulders: anchors && human ? shoulderSurface(anchors, human, width, height) : null,
+    neck: anchors && human ? measureBodyNeck(pose, anchors, human, width, height, confidence) : null,
   };
 }
 
@@ -98,11 +110,19 @@ export function readBodyFrame(value: unknown): BodyFrame {
     throw new Error("Expected version 1 body-frame JSON in unmirrored, normalized image coordinates.");
   }
   const image = dimensions(value.image);
-  const pose = value.pose.map((p): Landmark => {
+  const pose = value.pose.map((p): BodyLandmark => {
     if (!record(p) || !finite(p.x) || !finite(p.y) || !unit(p.visibility)) throw new Error("Invalid body landmark or confidence.");
-    return { x: p.x, y: p.y, visibility: p.visibility };
+    if (p.z !== undefined && (!finite(p.z) || Math.abs(p.z) > 10)) throw new Error("Invalid relative landmark depth.");
+    return { x: p.x, y: p.y, visibility: p.visibility, ...(p.z !== undefined ? { z: p.z } : {}) };
   });
   const frame = makeBodyFrame(pose, image.width, image.height, value.sequence, value.timestampMs);
+  if (frame.anchors && record(value.neck)) {
+    const sides = pair(value.neck), front = point(value.neck.front);
+    if (!unit(value.neck.confidence) || front.x < sides.left.x || front.x > sides.right.x) throw new Error("Invalid neck confidence or front anchor.");
+    const neckWidth = Math.hypot((sides.right.x - sides.left.x) * image.width, (sides.right.y - sides.left.y) * image.height);
+    const ratio = neckWidth / (frame.anchors.shoulderWidth * image.width);
+    if (ratio >= 0.08 && ratio <= 0.65) frame.neck = { ...sides, front, confidence: value.neck.confidence };
+  }
   if (frame.anchors && value.surfaceShoulders !== null && value.surfaceShoulders !== undefined) {
     const surface = pair(value.surfaceShoulders);
     const width = Math.hypot((surface.right.x - surface.left.x) * image.width, (surface.right.y - surface.left.y) * image.height);
@@ -139,6 +159,20 @@ export function readGarmentProfile(value: unknown): GarmentProfile {
   const { left, top, right, bottom } = value.bounds;
   if (![left, top, right, bottom].every(unit) || (right as number) <= (left as number) || (bottom as number) <= (top as number)) throw new Error("Invalid garment bounds.");
   const upper = pair(value.upper), waist = pair(value.waist), hem = pair(value.hem);
+  let neckline: GarmentNeckline | null = null;
+  if (value.neckline !== undefined && value.neckline !== null) {
+    if (!record(value.neckline)) throw new Error("Invalid neckline JSON.");
+    const sides = pair(value.neckline), front = point(value.neckline.front);
+    if (front.x <= sides.left.x || front.x >= sides.right.x || front.y < Math.min(sides.left.y, sides.right.y) || front.y > (hem.left.y + hem.right.y) / 2) throw new Error("Neckline front must lie between and below its sides, above the hem.");
+    if (value.neckline.fit !== undefined && value.neckline.fit !== "neck" && value.neckline.fit !== "preserve") throw new Error("Invalid neckline fit mode.");
+    neckline = { ...sides, front, ...(value.neckline.fit !== undefined ? { fit: value.neckline.fit } : {}) };
+    if (value.neckline.curve !== undefined) {
+      if (!Array.isArray(value.neckline.curve) || value.neckline.curve.length < 3 || value.neckline.curve.length > 128) throw new Error("Invalid source neckline curve.");
+      const curve = value.neckline.curve.map(point);
+      if (curve.some((p, i) => i > 0 && p.x <= curve[i - 1].x) || Math.abs(curve[0].x - sides.left.x) > 0.01 || Math.abs(curve.at(-1)!.x - sides.right.x) > 0.01) throw new Error("Neckline curve must run from its image-left to image-right anchor.");
+      neckline.curve = curve;
+    }
+  }
   if ((hem.left.y + hem.right.y) / 2 <= (upper.left.y + upper.right.y) / 2 + 0.02) throw new Error("Garment hem must be below its upper anchors.");
   if (waist.left.y <= upper.left.y || waist.right.y <= upper.right.y || waist.left.y >= hem.left.y || waist.right.y >= hem.right.y) {
     throw new Error("Garment waist anchors must be between upper anchors and hem.");
@@ -155,6 +189,7 @@ export function readGarmentProfile(value: unknown): GarmentProfile {
     bounds: { left: left as number, top: top as number, right: right as number, bottom: bottom as number },
     upper, waist, hem, sleeves: { left: sleeve(value.sleeves.left), right: sleeve(value.sleeves.right) },
     crotch: value.crotch === null ? null : point(value.crotch),
+    neckline,
   };
 }
 

@@ -1,9 +1,10 @@
-import { measureGarmentPixels } from "../lib/garmentBounds";
+import { findGarmentNeckPoints, measureGarmentPixels } from "../lib/garmentBounds";
 import type { GarmentKind, GarmentProfile, Point } from "./schema";
 
 type CV = typeof import("@techstark/opencv-js");
 export type GarmentRequest = { width: number; height: number; rgba: Uint8ClampedArray; parts?: Uint8ClampedArray; kind: GarmentKind; removeBackground: boolean };
-export type PreparedGarment = { profile: GarmentProfile; rgba: Uint8ClampedArray; parts: Uint8ClampedArray; warnings: string[] };
+export type PreparedGarment = { profile: GarmentProfile; rgba: Uint8ClampedArray; parts: Uint8ClampedArray; warnings: string[];
+  texture?: { width: number; height: number; rgba: Uint8ClampedArray } };
 
 /** OpenCV runs once per asset, never inside the video inference loop. Every Mat is released. */
 export function prepareGarment(cv: CV, input: GarmentRequest): PreparedGarment {
@@ -18,6 +19,15 @@ export function prepareGarment(cv: CV, input: GarmentRequest): PreparedGarment {
   let painted = false;
   if (input.parts) for (let k = 0; k < input.parts.length && !painted; k += 4) painted = marked(input.parts, k);
   const disposable: { delete(): void }[] = [];
+  const canonical = (pixels: Uint8ClampedArray, k: number): readonly number[] | null => {
+    if (pixels[k + 3] < 8 || (pixels[k] > 220 && pixels[k + 1] < 40 && pixels[k + 2] > 220)) return null;
+    let best: readonly number[] | null = null, distance = 160 * 160;
+    for (const color of [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]]) {
+      const score = (pixels[k] - color[0]) ** 2 + (pixels[k + 1] - color[1]) ** 2 + (pixels[k + 2] - color[2]) ** 2;
+      if (score < distance) { distance = score; best = color; }
+    }
+    return best;
+  };
   const keep = <T extends { delete(): void }>(mat: T): T => { disposable.push(mat); return mat; };
   try {
     if (transparent || !input.removeBackground) {
@@ -64,11 +74,27 @@ export function prepareGarment(cv: CV, input: GarmentRequest): PreparedGarment {
       if (!mask[i]) { rgba[p + 3] = 0; continue; }
       const x = i % w, y = Math.floor(i / w);
       left = Math.min(left, x); top = Math.min(top, y); right = Math.max(right, x); bottom = Math.max(bottom, y); count++;
-      if (input.parts && marked(input.parts, p)) parts.set(input.parts.subarray(p, p + 4), p);
-      else parts.set([0, 255, 0, 255], p);
+      let color = input.parts ? canonical(input.parts, p) : null;
+      if (!color && input.parts) {
+        // Resizing a transparent region mask leaves faint unlabeled fringes. Borrow nearby real labels
+        // instead of inventing green torso pixels along the outer edge of a red sleeve.
+        for (let radius = 1; radius <= 3 && !color; radius++) for (let dy = -radius; dy <= radius && !color; dy++) for (let dx = -radius; dx <= radius && !color; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const j = yy * w + xx;
+          if (raw[j] && components.data[j]) color = canonical(input.parts, j * 4);
+        }
+      }
+      parts.set(color ?? [0, 255, 0, 255], p);
     }
     if (count < n * 0.005) throw new Error("The cutout is too small. Correct the mask or use a tightly framed transparent garment image.");
-    const measured = measureGarmentPixels({ data: parts, width: w, height: h });
+    const geometryParts = parts.slice();
+    for (let k = 0; k < geometryParts.length; k += 4) {
+      // Collar/shoulder labels are real upper-body fabric. Excluding them moves the estimated shoulder
+      // seam inward toward the neck and incorrectly scales the entire garment up.
+      if (geometryParts[k + 3] && (geometryParts[k + 2] > 160 || (geometryParts[k] > 160 && geometryParts[k + 1] > 160))) geometryParts.set([0, 255, 0, 255], k);
+    }
+    const measured = measureGarmentPixels({ data: geometryParts, width: w, height: h });
     const nx = (x: number) => x / w, ny = (y: number) => y / h;
     const row = (y: number) => {
       y = Math.max(top, Math.min(bottom, Math.round(y)));
@@ -89,6 +115,31 @@ export function prepareGarment(cv: CV, input: GarmentRequest): PreparedGarment {
     const hem = row(bottom - Math.max(1, height * 0.02));
     const waist = row(upperY + (bottom - upperY) * (input.kind === "dress" ? 0.38 : lower ? 0.15 : 0.8));
     const normalize = (p: Point) => ({ x: nx(p.x), y: ny(p.y) });
+    let neckline: GarmentProfile["neckline"] = null;
+    const silhouetteNeck = !lower ? findGarmentNeckPoints(mask, w, h) : null;
+    if (silhouetteNeck) {
+      const neck = silhouetteNeck;
+      const center = Math.round((neck.left.x + neck.right.x) / 2);
+      let front = -1;
+      for (let y = Math.round(Math.min(neck.left.y, neck.right.y)); y < top + height * 0.45; y++) {
+        if (mask[y * w + center]) { front = y; break; }
+      }
+      if (front > Math.max(neck.left.y, neck.right.y) + 1) neckline = {
+        left: normalize(neck.left), right: normalize(neck.right), front: normalize({ x: center, y: front }),
+        fit: (front - (neck.left.y + neck.right.y) / 2) / (neck.right.x - neck.left.x) > 0.65 ? "preserve" : "neck",
+      };
+      if (neckline) {
+        const curve: Point[] = [];
+        const step = Math.max(1, Math.ceil((neck.right.x - neck.left.x) / 48));
+        const xs: number[] = [];
+        for (let x = neck.left.x; x < neck.right.x; x += step) xs.push(x);
+        xs.push(neck.right.x);
+        for (const x of xs) {
+          for (let y = top; y < top + height * 0.45; y++) if (mask[y * w + x]) { curve.push(normalize({ x, y })); break; }
+        }
+        if (curve.length === xs.length) neckline.curve = curve;
+      }
+    }
     const sleeves = lower ? { left: null, right: null } : {
       left: measured.sleeves?.left ? { shoulder: normalize(measured.sleeves.left.shoulder), cuff: normalize(measured.sleeves.left.cuff) } : null,
       right: measured.sleeves?.right ? { shoulder: normalize(measured.sleeves.right.shoulder), cuff: normalize(measured.sleeves.right.cuff) } : null,
@@ -109,7 +160,7 @@ export function prepareGarment(cv: CV, input: GarmentRequest): PreparedGarment {
     return { rgba, parts, warnings, profile: {
       schema: "designit.garment", version: 1, kind: input.kind, image: { width: w, height: h },
       bounds: { left: nx(left), top: ny(top), right: nx(right), bottom: ny(bottom) },
-      upper, waist, hem, sleeves, crotch,
+      upper, waist, hem, sleeves, crotch, neckline,
     } };
   } finally { for (const mat of disposable.reverse()) mat.delete(); }
 }

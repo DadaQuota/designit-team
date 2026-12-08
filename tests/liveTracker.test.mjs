@@ -7,7 +7,7 @@ globalThis.Worker=class{
  constructor(){workers.push(this);}
  postMessage(message){this.sent=message;}
  terminate(){this.stopped=true;}
- reply(error){const m=this.sent;this.onmessage({data:error?{id:m.id,error}:{id:m.id,json:JSON.stringify(makeBodyFrame([],m.width,m.height,m.id,m.timestampMs)),foreground:new Uint8ClampedArray(m.width*m.height*4)}});}
+ reply(error){const m=this.sent;this.onmessage({data:error?{id:m.id,error}:{id:m.id,json:JSON.stringify(makeBodyFrame([],m.width,m.height,m.id,m.timestampMs)),occlusion:new Uint8Array(m.width*m.height)}});}
 };
 const image=()=>({width:20,height:30,data:new Uint8ClampedArray(20*30*4)});
 

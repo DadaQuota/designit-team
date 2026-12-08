@@ -1,7 +1,82 @@
 import { keepWarpTrianglesOpen, warpLandmarkSleevePoint } from "../lib/shirtLandmarkFit";
 import { DEFAULT_FIT, visibleJoint, type BodyFrame, type FitSettings, type GarmentProfile, type Point } from "./schema";
+import { necklineSlope, necklineY } from "./neck";
+import { keepFabricArea3D } from "./fabricWarp";
 
 type Pair = { left: Point; right: Point };
+export type FabricRegion = "body" | "sleeveLeft" | "sleeveRight" | "collar";
+export function fabricRegion(profile: GarmentProfile, parts: Uint8ClampedArray | undefined, x: number, y: number): FabricRegion {
+  if (!parts || profile.kind === "pants" || profile.kind === "skirt") return "body";
+  const px = Math.min(profile.image.width - 1, Math.max(0, Math.floor(x * profile.image.width)));
+  const py = Math.min(profile.image.height - 1, Math.max(0, Math.floor(y * profile.image.height)));
+  const k = (py * profile.image.width + px) * 4;
+  if (parts[k] > 180 && parts[k + 1] < 100 && parts[k + 2] < 100 && parts[k + 3] >= 64) {
+    const left = x < (profile.upper.left.x + profile.upper.right.x) / 2;
+    if (left && profile.sleeves.left) return "sleeveLeft";
+    if (!left && profile.sleeves.right) return "sleeveRight";
+  }
+  const neck = profile.neckline;
+  if (neck) {
+    const span = neck.right.x - neck.left.x;
+    const u = (x - neck.left.x) / span;
+    const at = Math.min(neck.right.x, Math.max(neck.left.x, x));
+    const v = (y - necklineY(neck, at)) * profile.image.height / (span * profile.image.width);
+    if (u >= -0.35 && u <= 1.35 && v >= -0.25 && v <= 0.45) return "collar";
+  }
+  return "body";
+}
+const seamCache = new WeakMap<Uint8ClampedArray, { signature: string; distance: Float32Array }>();
+function seamDistances(profile: GarmentProfile, parts: Uint8ClampedArray): Float32Array {
+  const { width: w, height: h } = profile.image;
+  const signature = `${w}/${h}/${profile.upper.left.x + profile.upper.right.x}/${Boolean(profile.sleeves.left)}/${Boolean(profile.sleeves.right)}`;
+  const cached = seamCache.get(parts);
+  if (cached?.signature === signature) return cached.distance;
+  const d = new Float32Array(w * h).fill(w + h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const region = fabricRegion(profile, parts, (x + 0.5) / w, (y + 0.5) / h);
+    if (parts[(y * w + x) * 4 + 3] >= 64 && (region === "body" || region === "collar")) d[y * w + x] = 0;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (x) d[i] = Math.min(d[i], d[i - 1] + 1);
+    if (y) { d[i] = Math.min(d[i], d[i - w] + 1); if (x) d[i] = Math.min(d[i], d[i - w - 1] + 1.414); if (x + 1 < w) d[i] = Math.min(d[i], d[i - w + 1] + 1.414); }
+  }
+  for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--) {
+    const i = y * w + x;
+    if (x + 1 < w) d[i] = Math.min(d[i], d[i + 1] + 1);
+    if (y + 1 < h) { d[i] = Math.min(d[i], d[i + w] + 1); if (x) d[i] = Math.min(d[i], d[i + w - 1] + 1.414); if (x + 1 < w) d[i] = Math.min(d[i], d[i + w + 1] + 1.414); }
+  }
+  seamCache.set(parts, { signature, distance: d }); return d;
+}
+
+/** Extend a panel's deformation through neighboring transparent texels too. A grid cell straddles
+ * the silhouette; assigning its outside vertices to the torso creates sawtooth sleeve edges. */
+export function fabricVertexWeights(profile: GarmentProfile, parts: Uint8ClampedArray | undefined, uvs: ArrayLike<number>) {
+  const names: FabricRegion[] = ["body", "sleeveLeft", "sleeveRight", "collar"];
+  const regions = new Uint8Array(uvs.length / 2), weights = new Float32Array(regions.length).fill(1);
+  if (!parts) return { regions, weights };
+  const { width: w, height: h } = profile.image;
+  const labels = new Uint8Array(w * h).fill(255), queue = new Int32Array(w * h); let tail = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (parts[i * 4 + 3] >= 64) { labels[i] = names.indexOf(fabricRegion(profile, parts, (x + 0.5) / w, (y + 0.5) / h)); queue[tail++] = i; }
+  }
+  for (let head = 0; head < tail; head++) {
+    const i = queue[head], x = i % w;
+    for (const j of [x ? i - 1 : -1, x + 1 < w ? i + 1 : -1, i - w, i + w]) {
+      if (j >= 0 && j < labels.length && labels[j] === 255) { labels[j] = labels[i]; queue[tail++] = j; }
+    }
+  }
+  const distances = seamDistances(profile, parts);
+  const sourceWidth = Math.hypot((profile.upper.right.x - profile.upper.left.x) * w, (profile.upper.right.y - profile.upper.left.y) * h);
+  const margin = Math.max(w / 80, h / 96) * 2;
+  for (let i = 0; i < regions.length; i++) {
+    const x = Math.min(w - 1, Math.max(0, Math.floor(uvs[i * 2] * w))), y = Math.min(h - 1, Math.max(0, Math.floor((1 - uvs[i * 2 + 1]) * h)));
+    const index = y * w + x; regions[i] = labels[index] === 255 ? 0 : labels[index];
+    if (regions[i] === 1 || regions[i] === 2) weights[i] = smooth((distances[index] - margin) / Math.max(2, sourceWidth * 0.12));
+  }
+  return { regions, weights };
+}
 const add = (a: Point, b: Point): Point => ({ x: a.x + b.x, y: a.y + b.y });
 const sub = (a: Point, b: Point): Point => ({ x: a.x - b.x, y: a.y - b.y });
 const mul = (a: Point, s: number): Point => ({ x: a.x * s, y: a.y * s });
@@ -17,9 +92,11 @@ const centered = (center: Point, across: Point, width: number): Pair => ({ left:
 export type MeshFit = { vertices: Float32Array; base: Float32Array; status: string; partial: boolean; warpStrength: number };
 
 /** Inputs are the versioned JSON contracts, never DOM/video-specific coordinates. */
-export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike<number>, triangles: ArrayLike<number>, parts?: Uint8ClampedArray, settings: FitSettings = DEFAULT_FIT): MeshFit | { reason: string } {
+export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike<number>, triangles: ArrayLike<number>, parts?: Uint8ClampedArray, settings: FitSettings = DEFAULT_FIT, region?: FabricRegion): MeshFit | { reason: string } {
   if (!Object.values(settings).every((v) => typeof v === "string" || Number.isFinite(v)) ||
       !["hip", "knee", "ankle"].includes(settings.hemTarget) ||
+      (settings.collarDepth !== undefined && (settings.collarDepth < 0 || settings.collarDepth > 1.5)) ||
+      (settings.neckEase !== undefined && (settings.neckEase < 0.7 || settings.neckEase > 2)) ||
       settings.scale < 0.25 || settings.scale > 3 || settings.length < 0.25 || settings.length > 3 || settings.ease < 0.7 || settings.ease > 2 ||
       Math.abs(settings.offsetX) > 1 || Math.abs(settings.offsetY) > 1) return { reason: "Invalid fit adjustments." };
   const { width: pw, height: ph } = body.image, { width: gw, height: gh } = profile.image;
@@ -78,6 +155,7 @@ export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike
   const hemY = dot(sub(mid(sourceHem), sourceCenter), sourceDown);
   if (!(waistY > 0 && hemY > waistY)) return { reason: "Garment waist and hem anchors need to lie below the shoulders/waistband." };
   const scale = rootWidth / sourceWidth;
+  const seamDistance = parts && (region === "sleeveLeft" || region === "sleeveRight") ? seamDistances(profile, parts) : null;
   const basePoint = (p: Point) => { const l = local(p); return add(rootCenter, add(mul(across, l.x * scale), mul(down, l.y * scale))); };
   let partial = false;
   const notes: string[] = [];
@@ -128,6 +206,44 @@ export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike
     });
   };
   const base = new Float32Array(uvs.length / 2 * 3), vertices = new Float32Array(base.length);
+  const sourceNeck = !lower && (!region || region === "body" || region === "collar") && profile.neckline;
+  const targetNeck = !lower && body.neck && body.neck.confidence >= 0.75 ? body.neck : null;
+  if (sourceNeck && !targetNeck) { partial = true; notes.push("Neck skin not reliably visible; collar wrap is paused"); }
+  const warpNeck = (p: Point, mapped: Point) => {
+    if (!sourceNeck || !targetNeck) return { point: mapped, depth: 0 };
+    const sx = p.x / gw, sy = p.y / gh, span = sourceNeck.right.x - sourceNeck.left.x;
+    const u = (sx - sourceNeck.left.x) / span;
+    if (u < -0.35 || u > 1.35) return { point: mapped, depth: 0 };
+    const at = sourceNeck.left.x + clamp(u) * span;
+    const sourceCurveY = necklineY(sourceNeck, at), sourceSlope = necklineSlope(sourceNeck, at, gw, gh);
+    const normalDistance = (sy - sourceCurveY) * gh / Math.hypot(1, sourceSlope);
+    // Limit influence by vertical source distance. A steep traced sidewall must not turn the
+    // entire chest into a collar merely because its distance normal to that sidewall is small.
+    const vertical = (sy - sourceCurveY) * gh / (span * gw);
+    const projectedX = sx + (sy - sourceCurveY) * gh / gw * sourceSlope / (1 + sourceSlope ** 2);
+    const t = clamp((projectedX - sourceNeck.left.x) / span);
+    if (vertical < -0.25 || vertical > 0.45) return { point: mapped, depth: 0 };
+    const horizontal = u < 0 ? 1 - smooth(-u / 0.35) : u > 1 ? 1 - smooth((u - 1) / 0.35) : 1;
+    // Shoulder anchors must remain pinned while the inner neckline deforms independently.
+    const shoulderDistance = Math.min(len(sub(p, sourceUpper.left)), len(sub(p, sourceUpper.right))) / (span * gw);
+    const weight = horizontal * Math.exp(-Math.pow(vertical / 0.15, 2)) * smooth(shoulderDistance / 0.35);
+    const targetCenter = (targetNeck.left.x + targetNeck.right.x) / 2;
+    const targetSpan = (targetNeck.right.x - targetNeck.left.x) * (settings.neckEase ?? 1.08);
+    const sourceDip = (sourceNeck.front.y - (sourceNeck.left.y + sourceNeck.right.y) / 2) * gh / (span * gw);
+    const target = {
+      left: { x: targetCenter - targetSpan / 2, y: targetNeck.left.y },
+      right: { x: targetCenter + targetSpan / 2, y: targetNeck.right.y },
+      front: { x: targetCenter, y: sourceNeck.fit === "preserve" ? Math.max(targetNeck.front.y, (targetNeck.left.y + targetNeck.right.y) / 2 + sourceDip * targetSpan * pw / ph) : targetNeck.front.y },
+    };
+    const reference = rowMap({ x: at * gw, y: sourceCurveY * gh });
+    const destination = { x: (target.left.x + t * targetSpan) * pw, y: necklineY(target, target.left.x + t * targetSpan) * ph };
+    const targetSlope = necklineSlope(target, target.left.x + t * targetSpan, pw, ph);
+    const targetScale = targetSpan * pw / (span * gw), normalLength = normalDistance * targetScale;
+    const fitted = { x: destination.x - targetSlope / Math.hypot(1, targetSlope) * normalLength,
+      y: destination.y + normalLength / Math.hypot(1, targetSlope) };
+    const depth = Math.sin(t * Math.PI) ** 2 * Math.exp(-Math.pow(vertical / 0.25, 2)) * targetSpan * 0.32 * (settings.collarDepth ?? 0.65);
+    return { point: u >= 0 && u <= 1 ? mix(mapped, fitted, weight) : add(mapped, mul(sub(destination, reference), weight)), depth: depth * horizontal };
+  };
   const finish = (p: Point) => {
     const relative = sub(p, rootCenter);
     return { x: (rootCenter.x + relative.x * settings.scale) / pw + settings.offsetX,
@@ -137,6 +253,7 @@ export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike
     const p = { x: uvs[i * 2] * gw, y: (1 - uvs[i * 2 + 1]) * gh };
     const q = { x: p.x / gw, y: p.y / gh };
     let target = rowMap(p);
+    let armDepth: number | null = null;
     if (profile.kind === "pants" && profile.crotch && hipPair) {
       const side = q.x < profile.crotch.x ? "left" : "right";
       const crotchY = profile.crotch.y * gh;
@@ -148,10 +265,10 @@ export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike
         ? limbMap(p, sourceJoint, sourceFoot, hipPair[side], null, px(knees[side]!))
         : limbMap(p, sourceJoint, sourceFoot, hipPair[side], px(knees[side]!), px(ankles[side]!));
       if (limb) target = mix(target, limb, smooth((p.y - crotchY + gh * 0.02) / (gh * 0.08)));
-    } else if (!lower && parts) {
+    } else if (!lower && parts && (!region || region === "sleeveLeft" || region === "sleeveRight")) {
       const x = clamp(Math.floor(p.x), 0, gw - 1), y = clamp(Math.floor(p.y), 0, gh - 1), k = (y * gw + x) * 4;
-      if (parts[k] > 180 && parts[k + 1] < 100 && parts[k + 2] < 100 && parts[k + 3] > 64) {
-        const side = q.x < (profile.upper.left.x + profile.upper.right.x) / 2 ? "left" : "right";
+      if (region === "sleeveLeft" || region === "sleeveRight" || (parts[k] > 180 && parts[k + 1] < 100 && parts[k + 2] < 100 && parts[k + 3] > 64)) {
+        const side = region === "sleeveLeft" ? "left" : region === "sleeveRight" ? "right" : q.x < (profile.upper.left.x + profile.upper.right.x) / 2 ? "left" : "right";
         const sleeve = profile.sleeves[side];
         if (sleeve) {
           const start = gpx(sleeve.shoulder), end = gpx(sleeve.cuff);
@@ -159,15 +276,38 @@ export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike
           const limb = limbMap(p, start, end, root[side], elbow, wrist);
           if (limb) {
             const progress = dot(sub(p, start), sub(end, start)) / Math.max(1, len(sub(end, start)) ** 2);
-            target = mix(target, limb, smooth(progress * 4));
+            // Both panels interpolate a triangle around the painted seam. Pin a full two-cell
+            // neighborhood to the torso before allowing articulation, avoiding subtriangle cracks.
+            const seamMargin = Math.max(gw / 80, gh / 96) * 2;
+            const seamWeight = seamDistance ? smooth((seamDistance[y * gw + x] - seamMargin) / Math.max(2, sourceWidth * 0.12)) : smooth(progress * 4);
+            target = mix(target, limb, seamWeight);
+            const index = swap ? side === "left" ? 12 : 11 : side === "left" ? 11 : 12;
+            const shoulderZ = body.pose[index]?.z, elbowZ = body.pose[index + 2]?.z, wristZ = body.pose[index + 4]?.z;
+            const referenceZ = typeof body.pose[11]?.z === "number" && typeof body.pose[12]?.z === "number" ? (body.pose[11].z! + body.pose[12].z!) / 2 : null;
+            const upperLength = elbow ? len(sub(elbow, root[side])) : 0;
+            const forearmLength = elbow && wrist ? len(sub(wrist, elbow)) : 0;
+            const distance = clamp(progress) * Math.min(len(sub(end, start)) * scale, upperLength + forearmLength || Infinity);
+            let z: number | null = null;
+            if (typeof shoulderZ === "number" && typeof elbowZ === "number" && upperLength > 0) {
+              z = distance <= upperLength || typeof wristZ !== "number" || !forearmLength
+                ? shoulderZ + (elbowZ - shoulderZ) * clamp(distance / upperLength)
+                : elbowZ + (wristZ - elbowZ) * clamp((distance - upperLength) / forearmLength);
+            }
+            const depth = rootWidth / pw * 0.05 + (referenceZ !== null && z !== null ? (referenceZ - z) * 0.25 : 0.002);
+            const bodyDepth = rootWidth / pw * 0.045 * (1 - clamp(local(p).x / sourceWidth * 2, -1, 1) ** 2);
+            armDepth = bodyDepth + (depth - bodyDepth) * seamWeight;
           } else partial = true;
         }
       }
     }
-    const b = finish(basePoint(p)), t = finish(target);
+    const neck = warpNeck(p, target);
+    const b = finish(basePoint(p)), t = finish(neck.point);
     if (![b.x, b.y, t.x, t.y].every(Number.isFinite)) return { reason: "This pose cannot produce a stable garment mesh." };
     base[i * 3] = b.x; base[i * 3 + 1] = b.y;
     vertices[i * 3] = t.x; vertices[i * 3 + 1] = t.y;
+    // A shallow curved front surface and raised collar, rather than a zero-depth image plane.
+    const acrossBody = clamp((local(p).x / sourceWidth) * 2, -1, 1);
+    vertices[i * 3 + 2] = (armDepth ?? (lower ? 0.006 : rootWidth / pw * 0.045 * (1 - acrossBody ** 2))) + neck.depth;
   }
   // Transparent gaps between trouser legs or around sleeves are not fabric. They must not veto a valid
   // deformation of the visible panels merely because the rectangular grid spans those empty regions.
@@ -178,10 +318,16 @@ export function fitMesh(profile: GarmentProfile, body: BodyFrame, uvs: ArrayLike
       const x = clamp(Math.floor((uvs[a * 2] + uvs[b * 2] + uvs[c * 2]) / 3 * gw), 0, gw - 1);
       const y = clamp(Math.floor((1 - (uvs[a * 2 + 1] + uvs[b * 2 + 1] + uvs[c * 2 + 1]) / 3) * gh), 0, gh - 1);
       if (parts[(y * gw + x) * 4 + 3] < 64) continue;
+      if (region && fabricRegion(profile, parts, (x + 0.5) / gw, (y + 0.5) / gh) !== region) continue;
     }
     activeTriangles.push(a, b, c);
   }
-  const warpStrength = keepWarpTrianglesOpen(base, vertices, activeTriangles);
+  const sleeveSide = region === "sleeveLeft" ? "left" : region === "sleeveRight" ? "right" : null;
+  const armIndex = sleeveSide ? swap ? sleeveSide === "left" ? 12 : 11 : sleeveSide === "left" ? 11 : 12 : 0;
+  const zs = [body.pose[armIndex]?.z, body.pose[armIndex + 2]?.z, body.pose[armIndex + 4]?.z].filter((v): v is number => typeof v === "number");
+  const measuredDepth = sleeveSide && zs.length >= 2 && Math.max(...zs) - Math.min(...zs) > 0.005;
+  const warpStrength = measuredDepth || (region === "collar" && sourceNeck && targetNeck)
+    ? keepFabricArea3D(base, vertices, activeTriangles, ph / pw) : keepWarpTrianglesOpen(base, vertices, activeTriangles);
   if (warpStrength < 0.85) { partial = true; notes.push("Warp reduced to prevent folded triangles; adjust garment anchors or pose"); }
-  return { vertices, base, warpStrength, partial, status: notes.length ? notes.join(". ") : `${profile.kind} fitted to visible body landmarks` };
+  return { vertices, base, warpStrength, partial, status: (notes.length ? notes.join(". ") : `${profile.kind} fitted to visible body landmarks`) + (sourceNeck && targetNeck ? ". Neckline fitted with curved collar geometry" : "") };
 }

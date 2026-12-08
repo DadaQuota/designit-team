@@ -45,7 +45,27 @@ export async function prepareGarmentAsset(src: string, maskSrc: string | null, k
     worker.onmessage = (event: MessageEvent<{ result?: PreparedGarment; error?: string }>) => {
       finish();
       if (event.data.error || !event.data.result) reject(new Error(event.data.error || "No garment result."));
-      else resolve(event.data.result);
+      else {
+        try {
+          const result = event.data.result;
+          // Keep color detail separate from the 1024px mask/geometry analysis. Do not upscale a low-res
+          // worker image and call it HD: resample the original source image itself up to 2048px.
+          const textureScale = Math.min(1, 2048 / Math.max(image.naturalWidth, image.naturalHeight));
+          const tw = Math.round(image.naturalWidth * textureScale), th = Math.round(image.naturalHeight * textureScale);
+          const texture = document.createElement("canvas"); texture.width = tw; texture.height = th;
+          const tc = texture.getContext("2d", { willReadFrequently: true });
+          if (!tc) throw new Error("Could not preserve the full-resolution garment texture.");
+          tc.drawImage(image, 0, 0, tw, th);
+          const pixels = tc.getImageData(0, 0, tw, th);
+          for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) {
+            const mx = Math.min(width - 1, Math.floor((x + 0.5) * width / tw)), my = Math.min(height - 1, Math.floor((y + 0.5) * height / th));
+            const alpha = result.rgba[(my * width + mx) * 4 + 3];
+            if (!alpha) pixels.data[(y * tw + x) * 4 + 3] = 0;
+          }
+          result.texture = { width: tw, height: th, rgba: pixels.data };
+          resolve(result);
+        } catch (error) { reject(error instanceof Error ? error : new Error("Texture preparation failed.")); }
+      }
     };
     worker.onerror = (event) => { finish(); reject(new Error(event.message || "OpenCV worker failed. Run npm run sync:opencv, restart the server and retry.")); };
     worker.onmessageerror = () => { finish(); reject(new Error("Could not read the prepared garment.")); };

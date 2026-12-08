@@ -42,7 +42,14 @@ async function loadPhotoLayer(photo: HTMLImageElement, kind: LayerKind) {
     const source = await getPersonPhotoSource(photo);
     if (kind === "shirtCleanup") {
       const person = await parser.parsePhoto(source.canvas, source.person);
-      return photoTryOn.cleanOriginalShirt(person);
+      const cleaned = photoTryOn.cleanOriginalShirt(person);
+      if (!cleaned) return null;
+      // The cleanup model runs below source resolution. Only its reconstructed pixels belong in this
+      // overlay; redrawing the unchanged person/background would blur the entire HD preview.
+      for (let i = 0; i < cleaned.data.length; i += 4) {
+        if (cleaned.data[i] === person.image.data[i] && cleaned.data[i + 1] === person.image.data[i + 1] && cleaned.data[i + 2] === person.image.data[i + 2]) cleaned.data[i + 3] = 0;
+      }
+      return cleaned;
     }
     const person = await source.person;
     return photoTryOn.getVisibleArmLayer(person, { torsoOnly: true });

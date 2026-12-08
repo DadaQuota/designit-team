@@ -525,7 +525,7 @@ function createTorsoMask({ data, width, height }: GarmentMask): Uint8Array {
 }
 //adapted from garmentNeckPoints() in photoTryOn.ts
 //finds the left and right edges of the neckline opening.
-function findGarmentNeckPoints(torso: Uint8Array, w: number, h: number): GarmentAnchorPoints["neckline"] {
+export function findGarmentNeckPoints(torso: Uint8Array, w: number, h: number): GarmentAnchorPoints["neckline"] {
   let top = h;
   let bottom = -1;
   let minX = w;

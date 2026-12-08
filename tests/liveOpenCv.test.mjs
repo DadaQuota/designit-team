@@ -83,3 +83,19 @@ test('transparent leg gaps cannot cancel trouser articulation or push cuffs belo
  assert.ok(Math.abs(feet.vertices[4]-.888)<1e-5);
  geometry.dispose();
 });
+
+test('antialiased sleeve-mask fringes retain the neighboring sleeve label instead of becoming a torso outline',()=>{
+ const input=fixture();
+ for(let y=20;y<65;y++)for(let x=25;x<35;x++)input.parts.set([255,0,0,255],(y*input.width+x)*4);
+ for(let y=20;y<65;y++)input.parts.set([255,0,0,2],(y*input.width+25)*4);
+ const out=prepareGarment(cv,input),k=(30*input.width+25)*4;
+ assert.deepEqual([...out.parts.slice(k,k+4)],[255,0,0,255]);
+});
+
+test('painted collar and shoulder details contribute to upper garment geometry rather than shrinking its shoulder span',()=>{
+ const input=fixture();
+ for(let y=15;y<30;y++)for(let x=25;x<75;x++)input.parts.set(x<40||x>60?[255,255,0,255]:[0,0,255,255],(y*input.width+x)*4);
+ const out=prepareGarment(cv,input);
+ assert.ok(out.profile.upper.left.x<=.26);
+ assert.ok(out.profile.upper.right.x>=.73);
+});

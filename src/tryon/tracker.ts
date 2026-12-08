@@ -1,7 +1,7 @@
 import { FrameGate } from "./frameGate";
 import { readBodyFrame, type BodyFrame } from "./schema";
 
-export type TrackedFrame = { frame: BodyFrame; foreground: Uint8ClampedArray; elapsedMs: number; backend: "CPU" | "GPU" };
+export type TrackedFrame = { frame: BodyFrame; occlusion: Uint8Array; elapsedMs: number; backend: "CPU" | "GPU" };
 export class BodyTracker {
   private worker: Worker;
   private gate = new FrameGate();
@@ -11,7 +11,7 @@ export class BodyTracker {
   private initialized = false;
   constructor() {
     this.worker = new Worker(new URL("./tracking.worker.ts", import.meta.url), { type: "module" });
-    this.worker.onmessage = (event: MessageEvent<{ id: number; json?: string; foreground?: Uint8ClampedArray; error?: string; backend?: "CPU" | "GPU" }>) => {
+    this.worker.onmessage = (event: MessageEvent<{ id: number; json?: string; occlusion?: Uint8Array; error?: string; backend?: "CPU" | "GPU" }>) => {
       const request = this.pending;
       if (!request || request.token.sequence !== event.data.id) return;
       this.pending = null;
@@ -21,9 +21,9 @@ export class BodyTracker {
       try {
         const frame = readBodyFrame(JSON.parse(event.data.json!));
         if (frame.sequence !== event.data.id || frame.image.width !== request.width || frame.image.height !== request.height ||
-            !(event.data.foreground instanceof Uint8ClampedArray) || event.data.foreground.length !== request.width * request.height * 4) throw new Error("Tracking returned a mismatched frame.");
+            !(event.data.occlusion instanceof Uint8Array) || event.data.occlusion.length !== request.width * request.height || event.data.occlusion.some((label) => label > 5)) throw new Error("Tracking returned a mismatched frame.");
         this.initialized = true;
-        request.resolve({ frame, foreground: event.data.foreground, elapsedMs: performance.now() - request.started, backend: event.data.backend === "GPU" ? "GPU" : "CPU" });
+        request.resolve({ frame, occlusion: event.data.occlusion, elapsedMs: performance.now() - request.started, backend: event.data.backend === "GPU" ? "GPU" : "CPU" });
       } catch (error) { request.reject(error instanceof Error ? error : new Error("Invalid tracking result.")); }
     };
     this.worker.onerror = (event) => this.fail(new Error(event.message || "Body tracking worker failed to start."));

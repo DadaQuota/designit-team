@@ -1,6 +1,6 @@
 import { FilesetResolver, ImageSegmenter, PoseLandmarker } from "@mediapipe/tasks-vision";
-import { getVisibleArmLayer, HUMAN_FACE_SKIN, HUMAN_HAIR, type Landmark } from "../lib/photoTryOn";
-import { makeBodyFrame } from "./schema";
+import { makeBodyFrame, type BodyLandmark } from "./schema";
+import { occlusionLabels } from "./occlusion";
 
 const scope = self as unknown as {
   import: (url: string) => Promise<unknown>;
@@ -26,7 +26,7 @@ async function loadModels() {
           const segmenter = await ImageSegmenter.createFromOptions(fileset, {
             ...(backend === "GPU" ? { canvas: new OffscreenCanvas(1, 1) } : {}),
             baseOptions: { modelAssetPath: "/static-libs/selfie_multiclass_256x256.tflite", delegate: backend },
-            runningMode: "VIDEO", outputCategoryMask: true, outputConfidenceMasks: false,
+            runningMode: "VIDEO", outputCategoryMask: true, outputConfidenceMasks: true,
           });
           return { pose, segmenter, backend };
         } catch (error) { pose.close(); throw error; }
@@ -67,28 +67,29 @@ self.onmessage = async (event: MessageEvent<{ id: number; width: number; height:
     const timestamp = Math.max(previousTimestamp + 1, timestampMs);
     previousTimestamp = timestamp;
     const result = pose.detectForVideo(image, timestamp);
-    let landmarks: Landmark[];
+    let landmarks: BodyLandmark[];
     try {
-      landmarks = (result.landmarks[0] ?? []).map((p) => ({ x: p.x, y: p.y, visibility: p.visibility ?? 0 }));
+      landmarks = (result.landmarks[0] ?? []).map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility ?? 0 }));
     } finally { result.close(); }
     const human = new Uint8Array(width * height);
+    const confidence = new Uint8Array(width * height);
     if (landmarks.length) segmenter.segmentForVideo(image, timestamp, (segmentation) => {
       const mask = segmentation.categoryMask;
       if (!mask) return;
       const data = mask.getAsUint8Array();
+      const scores = (segmentation.confidenceMasks ?? []).map((m) => ({ width: m.width, height: m.height, data: m.getAsFloat32Array() }));
       for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-        human[y * width + x] = data[Math.min(mask.height - 1, Math.floor(y * mask.height / height)) * mask.width + Math.min(mask.width - 1, Math.floor(x * mask.width / width))];
+        const label = data[Math.min(mask.height - 1, Math.floor(y * mask.height / height)) * mask.width + Math.min(mask.width - 1, Math.floor(x * mask.width / width))];
+        human[y * width + x] = label;
+        const score = scores[label];
+        if (score) confidence[y * width + x] = Math.round(255 * score.data[Math.min(score.height - 1, Math.floor(y * score.height / height)) * score.width + Math.min(score.width - 1, Math.floor(x * score.width / width))]);
       }
     });
-    const frame = makeBodyFrame(landmarks, width, height, id, timestampMs, human);
+    const frame = makeBodyFrame(landmarks, width, height, id, timestampMs, human, confidence);
     const parsed = { image: { width, height, data: rgba }, pose: landmarks, human };
-    const arms = getVisibleArmLayer(parsed, { torsoOnly: true });
-    const foreground = arms?.data ?? new Uint8ClampedArray(rgba.length);
-    for (let p = 0; p < human.length; p++) {
-      if (human[p] === HUMAN_FACE_SKIN || human[p] === HUMAN_HAIR) foreground.set(rgba.subarray(p * 4, p * 4 + 4), p * 4);
-    }
+    const occlusion = occlusionLabels(parsed, frame, confidence);
     // JSON is the public geometry contract. Image masks travel separately as transferable bytes.
-    scope.postMessage({ id, json: JSON.stringify(frame), foreground, backend }, [foreground.buffer]);
+    scope.postMessage({ id, json: JSON.stringify(frame), occlusion, backend }, [occlusion.buffer]);
   } catch (error) {
     scope.postMessage({ id, error: error instanceof Error ? error.message : "Body tracking failed." });
   }

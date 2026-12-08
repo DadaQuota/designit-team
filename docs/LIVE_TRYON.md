@@ -2,7 +2,9 @@
 
 Repository: https://github.com/DadaQuota/designit-team
 
-Branch: `feature/live-mesh-tryon`, based on the team's combined `integration/tryon-demo` branch. This update changes Studio's garment fitting for both camera and photo mode. Necklace and earring fitting retain their existing renderer. The earlier `/overlay-warp` photo experiment is also retained.
+Quality follow-up: see [TRYON_QUALITY_UPDATE.md](TRYON_QUALITY_UPDATE.md) for the new update package, installation and known limitations.
+
+Original live branch: `feature/live-mesh-tryon`, based on the team's combined `integration/tryon-demo` branch. This update changes Studio's garment fitting for both camera and photo mode. Necklace and earring fitting retain their existing renderer. The earlier `/overlay-warp` photo experiment is also retained.
 
 ## Install the prepared update
 
@@ -45,7 +47,7 @@ In PowerShell, use `npm.cmd` instead of `npm` if execution policy blocks `npm.ps
 ## Camera, photo and video workflow
 
 1. Choose the garment category: Top/shirt/jacket, Dress/long coat, Skirt, or Trousers/shorts. Category is a manual choice; OpenCV does not infer garment semantics.
-2. Choose a garment image, or use the garment already selected in Studio. A tightly framed transparent PNG is preferable. Local PNG/JPEG/WebP files up to 20 MB and 30 megapixels are supported. The working texture is reduced proportionally to at most 1024 pixels per side.
+2. Choose a garment image, or use the garment already selected in Studio. A tightly framed transparent PNG is preferable. Local PNG/JPEG/WebP files up to 20 MB and 30 megapixels are supported. The working texture is reduced proportionally to at most 2048 pixels per side for rendering; garment analysis uses at most 1024 pixels per side.
 3. Review OpenCV's cutout. For an opaque photo, it uses your painted regions if available; otherwise it attempts GrabCut background extraction. Auto extraction can keep a model or remove fabric. Correct the garment regions, import a saved colored region-mask PNG, or supply a better transparent cutout. Turning off background removal preserves an opaque image as a rectangle.
 4. In Edit garment regions, mark torso/main garment green, sleeves red, shoulder details yellow, and neckline blue. Use the editor's opening controls where needed. Select Use regions in live fitting to save and close. The model wrapper now includes trousers, shorts and skirt classes in the main garment region.
 5. Open Calibrate garment anchors. Upper anchors should sit on the garment's shoulder seams for tops/dresses, or waistband edges for skirts/pants. Confirm waist, hem, cuffs and, for trousers, the crotch. Select an anchor and click the correct point on the cutout, or use the numeric X/Y fields. Coordinates are normalized from 0 to 1. Left/right refers to the image, not the wearer's anatomical side.
@@ -54,7 +56,7 @@ In PowerShell, use `npm.cmd` instead of `npm` if execution policy blocks `npm.ps
    - Photo: upload a matching person image. One body analysis is performed; fit sliders and garment-anchor edits reuse that result.
    - Video file: upload a browser-decodable MP4 or WebM, up to 200 MB, and use the video controls to play or pause it. MOV support depends on the browser's codecs. Looping is enabled. Seeking and loops invalidate old results and reset the tracking graphs while retaining initialized models.
 7. Stand or select footage with one person facing the camera. Show the relevant joints. Tops require both shoulders. Skirts require hips. Full trousers require hips, knees and ankles. Choose a knee hem for shorts; shorts do not require visible ankles.
-8. Show body points to check detection. Show mesh reveals deformation. Mirror whole preview flips the person, garment and overlays together; JSON remains unmirrored. Disable mirroring when using video playback controls.
+8. Show body points to check detection. Show mesh reveals deformation. Mirror whole preview flips the person, garment and overlays together; JSON remains unmirrored. Video playback controls remain outside the mirrored preview.
 9. Adjust overall size, length, width/ease, horizontal/vertical offset and hem target. Reset fit adjustments restores category defaults. Missing optional targets preserve garment proportions with an explicit partial-fit message; the fitter does not substitute illustrated demo points.
 10. Keep visible hands and face in front restores recognized bare forearms/hands, face and hair over the garment. It is an approximate occlusion layer. Original-shirt cleanup is an optional, experimental photo-only reconstruction; it is disabled by default and is not applied to live video.
 
@@ -64,9 +66,9 @@ If tracking fails, read the error, choose a clearer source or reduce analysis si
 
 The worker serializes each body result as JSON before the renderer consumes it. Binary image layers are transferred separately rather than encoded as large JSON arrays.
 
-`body-frame.json` contains `schema: "designit.body-frame"`, `version: 1`, a sequence and monotonic capture timestamp, parsed image dimensions, `coordinateSpace: "normalized-image-top-left"`, `mirrored: false`, MediaPipe's normalized pose joints and visibility, Niya's measured body anchors, and optional shoulder-surface points traced from skin/clothing above the joints. Shoulder/hip/arm labels in `anchors` are ordered by image side; `pose` retains MediaPipe's anatomical landmark indices.
+`body-frame.json` contains `schema: "designit.body-frame"`, `version: 1`, a sequence and monotonic capture timestamp, parsed image dimensions, `coordinateSpace: "normalized-image-top-left"`, `mirrored: false`, MediaPipe's normalized pose joints and visibility, Niya's measured body anchors, optional shoulder-surface points traced from skin/clothing above the joints, relative pose depth (`z`, not metric depth), and a confidence-qualified neck opening measured from visible skin. Shoulder/hip/arm labels in `anchors` are ordered by image side; `pose` retains MediaPipe's anatomical landmark indices.
 
-`garment-anchors.json` contains `schema: "designit.garment"`, `version: 1`, category, processed image dimensions and bounds, source upper/waist/hem pairs, optional sleeve shoulder/cuff pairs and a crotch point for trousers. All points use the garment image's normalized coordinates.
+`garment-anchors.json` contains `schema: "designit.garment"`, `version: 1`, category, processed image dimensions and bounds, source upper/waist/hem pairs, optional sleeve shoulder/cuff pairs a crotch point for trousers, and an optional calibrated neckline with left/right/front points, a traced source curve and a neck-following or shape-preserving fit mode. All points use the garment image's normalized coordinates.
 
 Download the body JSON, garment JSON, region-mask PNG and processed cutout PNG from the JSON panel. Preserve all four files with the original matching person image/crop for repeatable comparisons. Garment JSON alone does not contain a texture or colored region mask. You can import corrected garment JSON after preparing the same category and matching cutout. Import body JSON only with a matching photo; live video gets fresh detections. The earlier Niya `image` + `anchors` JSON format remains supported for photos. It cannot articulate trousers without knee/ankle data, which that older export does not contain.
 
@@ -78,10 +80,10 @@ JSON readers validate schema/version, dimensions, finite points, confidence, coo
 - `src/components/GarmentAnchorEditor.tsx`: source-anchor calibration by click or numeric fields.
 - `src/tryon/schema.ts`: versioned contracts, validation, legacy JSON adaptation and shoulder-surface measurement.
 - `src/tryon/garmentCv.ts` and `garment.worker.ts`: OpenCV alpha/mask handling, GrabCut, morphology, contours and source geometry. OpenCV is used for garment preparation; MediaPipe is the learned person detector.
-- `src/tryon/tracking.worker.ts`: persistent VIDEO-mode pose and human segmentation models, monotonic timestamps, graph reset after discontinuities and foreground-layer generation.
+- `src/tryon/tracking.worker.ts`: persistent VIDEO-mode pose and human segmentation models, monotonic timestamps, graph reset after discontinuities and confidence-filtered semantic occlusion labels. Original-resolution person pixels are restored by the main-thread compositor.
 - `src/tryon/tracker.ts` and `frameGate.ts`: one in-flight frame, timeout/error handling, response validation and source disposal.
 - `src/tryon/meshFit.ts`: category-aware shoulder/waist/hem placement, sleeves, independent trouser legs, adjustments and fold protection. Empty texture gaps do not veto valid fabric-panel deformation. Waist estimates are bounded when a person mask merges arms into the torso.
-- `src/tryon/meshRenderer.ts`: persistent Three.js mesh/texture, interpolation and expiration of stale fits.
+- `src/tryon/meshRenderer.ts`: persistent Three.js torso, sleeve and collar panels, high-resolution textures, depth-tested surfaces and expiration of stale fits.
 - `scripts/sync-opencv.mjs`: local runtime and license preparation from the pinned OpenCV dependency. A small UMD-root shim supports ES module workers; the algorithms and embedded WASM remain unchanged.
 
 The old TensorFlow/BodyPix scripts now load only when the legacy Body Silhouette view is mounted, rather than blocking every page before hydration. That separate legacy view keeps its own implementation. Ads and analytics, if enabled elsewhere in the app, are independent of the new local CV pipeline.
@@ -93,7 +95,7 @@ npm run check:tryon
 npm run build
 ```
 
-`check:tryon` runs 70 previous overlay regression tests plus 21 live-fit/OpenCV/tracker tests, focused ESLint and strict TypeScript checks including the worker sources. CI runs it for pull requests into main. The production build still inherits the legacy `ignoreBuildErrors` setting; a passing build is not a full-project strict type check.
+`check:tryon` runs 70 previous overlay regression tests plus 37 live-fit/OpenCV/tracker/quality tests, focused ESLint and strict TypeScript checks including the worker sources. CI runs it for pull requests into main. The production build still inherits the legacy `ignoreBuildErrors` setting; a passing build is not a full-project strict type check.
 
 The local implementation was checked in Chromium with real MediaPipe inference on one public repository photo, a simulated camera stream using that photo, and a generated moving video. Checks exercised photo/camera rendering, camera track release, video playback/seeking/source changes, trouser fitting and hiding the mesh when no person was detected. These are integration checks, not proof of visual accuracy across a garment/body dataset. Physical webcams, Windows/macOS devices, hardware GPU inference and mobile browsers still need team testing.
 

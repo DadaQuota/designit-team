@@ -2,13 +2,15 @@
 /* eslint-disable @next/next/no-img-element -- Local cutout preview shares exact pixel coordinates with anchor JSON. */
 import { useState } from "react";
 import { readGarmentProfile, type GarmentProfile, type Point } from "../tryon/schema";
+import { defaultNeckline } from "../tryon/neck";
 
-type AnchorName = "upper.left" | "upper.right" | "waist.left" | "waist.right" | "hem.left" | "hem.right" | "crotch" | "sleeves.left.cuff" | "sleeves.right.cuff";
-const names: AnchorName[] = ["upper.left", "upper.right", "waist.left", "waist.right", "hem.left", "hem.right", "crotch", "sleeves.left.cuff", "sleeves.right.cuff"];
-const labels = ["Upper image-left", "Upper image-right", "Waist image-left", "Waist image-right", "Hem image-left", "Hem image-right", "Crotch (pants)", "Image-left sleeve cuff", "Image-right sleeve cuff"];
+type AnchorName = "upper.left" | "upper.right" | "waist.left" | "waist.right" | "hem.left" | "hem.right" | "crotch" | "sleeves.left.cuff" | "sleeves.right.cuff" | "neckline.left" | "neckline.right" | "neckline.front";
+const names: AnchorName[] = ["upper.left", "upper.right", "waist.left", "waist.right", "hem.left", "hem.right", "crotch", "sleeves.left.cuff", "sleeves.right.cuff", "neckline.left", "neckline.right", "neckline.front"];
+const labels = ["Upper image-left", "Upper image-right", "Waist image-left", "Waist image-right", "Hem image-left", "Hem image-right", "Crotch (pants)", "Image-left sleeve cuff", "Image-right sleeve cuff", "Neckline image-left", "Neckline image-right", "Neckline front / lowest point"];
 function getPoint(profile: GarmentProfile, key: AnchorName): Point | null {
   if (key === "crotch") return profile.crotch;
   const keys = key.split(".");
+  if (keys[0] === "neckline") return profile.neckline?.[keys[1] as "left" | "right" | "front"] ?? null;
   if (keys[0] === "sleeves") return profile.sleeves[keys[1] as "left" | "right"]?.cuff ?? null;
   return profile[keys[0] as "upper" | "waist" | "hem"][keys[1] as "left" | "right"];
 }
@@ -19,6 +21,11 @@ export default function GarmentAnchorEditor({ profile, preview, onChange }: { pr
   const update = (point: Point) => {
     const next = structuredClone(profile), keys = selected.split(".");
     if (selected === "crotch") next.crotch = point;
+    else if (keys[0] === "neckline") {
+      next.neckline ??= defaultNeckline(next.upper, next.image);
+      delete next.neckline.curve;
+      next.neckline[keys[1] as "left" | "right" | "front"] = point;
+    }
     else if (keys[0] === "sleeves") {
       const side = keys[1] as "left" | "right";
       next.sleeves[side] = { shoulder: next.upper[side], cuff: point };
@@ -34,6 +41,16 @@ export default function GarmentAnchorEditor({ profile, preview, onChange }: { pr
     <details className="rounded-xl border border-stone-300 bg-white p-3">
       <summary className="cursor-pointer font-semibold">Calibrate garment anchors</summary>
       <p className="my-2 text-sm">Choose an anchor, then click its position on the garment or enter normalized coordinates. Upper anchors are shoulder seams for tops/dresses and waistband edges for skirts/pants.</p>
+      {(profile.kind === "top" || profile.kind === "dress") && <>
+        <p className="my-2 text-sm">Neckline points mark the two ends and the lowest/front edge of the opening. Fabric above that curve is cleared to reveal the neck. Calibrate these separately from the shoulders.</p>
+        <button type="button" className="my-2 min-h-11 rounded border px-3 py-2" onClick={() => {
+          try { onChange(readGarmentProfile({ ...profile, neckline: profile.neckline ? null : defaultNeckline(profile.upper, profile.image) })); setSelected(profile.neckline ? "upper.left" : "neckline.front"); setError(null); }
+          catch (reason) { setError(reason instanceof Error ? reason.message : "Could not initialize the neckline."); }
+        }}>{profile.neckline ? "Disable neckline fitting" : "Add neckline calibration"}</button>
+        {profile.neckline && <label className="block">Neckline fit <select className="m-2 rounded border p-2" value={profile.neckline.fit ?? "neck"} onChange={(event) => onChange({ ...profile, neckline: { ...profile.neckline!, fit: event.target.value as "neck" | "preserve" } })}>
+          <option value="neck">Follow measured neck (crew collar)</option><option value="preserve">Preserve lower neckline (V / scoop)</option>
+        </select></label>}
+      </>}
       <label className="block">Anchor <select className="m-2 rounded border p-2" value={selected} onChange={(event) => setSelected(event.target.value as AnchorName)}>
         {names.map((name, index) => <option key={name} value={name}>{labels[index]}</option>)}
       </select></label>
