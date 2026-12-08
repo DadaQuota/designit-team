@@ -1,0 +1,53 @@
+"use client";
+/* eslint-disable @next/next/no-img-element -- Local cutout preview shares exact pixel coordinates with anchor JSON. */
+import { useState } from "react";
+import { readGarmentProfile, type GarmentProfile, type Point } from "../tryon/schema";
+
+type AnchorName = "upper.left" | "upper.right" | "waist.left" | "waist.right" | "hem.left" | "hem.right" | "crotch" | "sleeves.left.cuff" | "sleeves.right.cuff";
+const names: AnchorName[] = ["upper.left", "upper.right", "waist.left", "waist.right", "hem.left", "hem.right", "crotch", "sleeves.left.cuff", "sleeves.right.cuff"];
+const labels = ["Upper image-left", "Upper image-right", "Waist image-left", "Waist image-right", "Hem image-left", "Hem image-right", "Crotch (pants)", "Image-left sleeve cuff", "Image-right sleeve cuff"];
+function getPoint(profile: GarmentProfile, key: AnchorName): Point | null {
+  if (key === "crotch") return profile.crotch;
+  const keys = key.split(".");
+  if (keys[0] === "sleeves") return profile.sleeves[keys[1] as "left" | "right"]?.cuff ?? null;
+  return profile[keys[0] as "upper" | "waist" | "hem"][keys[1] as "left" | "right"];
+}
+export default function GarmentAnchorEditor({ profile, preview, onChange }: { profile: GarmentProfile; preview: string; onChange(profile: GarmentProfile): void }) {
+  const [selected, setSelected] = useState<AnchorName>("upper.left");
+  const [error, setError] = useState<string | null>(null);
+  const current = getPoint(profile, selected) ?? { x: 0.5, y: 0.45 };
+  const update = (point: Point) => {
+    const next = structuredClone(profile), keys = selected.split(".");
+    if (selected === "crotch") next.crotch = point;
+    else if (keys[0] === "sleeves") {
+      const side = keys[1] as "left" | "right";
+      next.sleeves[side] = { shoulder: next.upper[side], cuff: point };
+    } else {
+      const part = keys[0] as "upper" | "waist" | "hem", side = keys[1] as "left" | "right";
+      next[part][side] = point;
+      if (part === "upper" && next.sleeves[side]) next.sleeves[side]!.shoulder = point;
+    }
+    try { onChange(readGarmentProfile(next)); setError(null); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Invalid anchor position."); }
+  };
+  return (
+    <details className="rounded-xl border border-stone-300 bg-white p-3">
+      <summary className="cursor-pointer font-semibold">Calibrate garment anchors</summary>
+      <p className="my-2 text-sm">Choose an anchor, then click its position on the garment or enter normalized coordinates. Upper anchors are shoulder seams for tops/dresses and waistband edges for skirts/pants.</p>
+      <label className="block">Anchor <select className="m-2 rounded border p-2" value={selected} onChange={(event) => setSelected(event.target.value as AnchorName)}>
+        {names.map((name, index) => <option key={name} value={name}>{labels[index]}</option>)}
+      </select></label>
+      <div className="flex flex-wrap gap-3">{(["x", "y"] as const).map((axis) => <label key={axis}>{axis.toUpperCase()} <input aria-label={`${labels[names.indexOf(selected)]} ${axis}`} className="w-24 rounded border p-2" type="number" min={0} max={1} step={0.005} value={Number(current[axis].toFixed(4))} onChange={(event) => update({ ...current, [axis]: Number(event.target.value) })} /></label>)}</div>
+      {error && <p role="alert" className="my-2 text-red-800">{error}</p>}
+      <div className="relative mx-auto my-3 max-w-sm overflow-hidden rounded bg-stone-100" style={{ aspectRatio: `${profile.image.width}/${profile.image.height}` }}>
+        <img src={preview} alt="Prepared garment with editable fitting anchors" className="absolute inset-0 h-full w-full" />
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 h-full w-full cursor-crosshair" aria-hidden="true" onPointerDown={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          if (rect.width && rect.height) update({ x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)), y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)) });
+        }}>
+          {names.map((name) => { const p = getPoint(profile, name); return p && <circle key={name} cx={p.x * 100} cy={p.y * 100} r={name === selected ? 2 : 1.2} fill={name === selected ? "#c2410c" : "#166534"} stroke="white" strokeWidth={0.4} />; })}
+        </svg>
+      </div>
+    </details>
+  );
+}

@@ -1,0 +1,391 @@
+"use client";
+/* eslint-disable @next/next/no-img-element -- Local media and pixel-aligned calibration previews. */
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import GarmentPartPainter from "./GarmentPartPainter";
+import GarmentAnchorEditor from "./GarmentAnchorEditor";
+import PhotoTryOnLayer from "./PhotoTryOnLayer";
+import { BodyTracker } from "../tryon/tracker";
+import { GarmentMeshRenderer } from "../tryon/meshRenderer";
+import { downloadJson, downloadPixels, loadImage, prepareGarmentAsset } from "../tryon/garmentAsset";
+import { DEFAULT_FIT, defaultHem, readBodyJson, readGarmentProfile, type BodyFrame, type FitSettings, type GarmentKind, type GarmentProfile, type HemTarget } from "../tryon/schema";
+import type { PreparedGarment } from "../tryon/garmentCv";
+
+type Source = "webcam" | "photo" | "video";
+type Asset = { src: string; name: string };
+const action = "min-h-11 rounded-lg border border-stone-400 bg-white px-3 py-2 text-stone-900 hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-900";
+const primary = `${action} !border-stone-900 !bg-stone-900 !text-white hover:!bg-stone-700`;
+const imageTypes = "image/png,image/jpeg,image/webp";
+function sameAspect(width: number, height: number, reference: { width: number; height: number }) {
+  return Math.abs(height - reference.height * width / reference.width) <= Math.max(1, width / reference.width);
+}
+function clearCanvas(canvas: HTMLCanvasElement | null) { canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height); }
+
+export default function LiveGarmentTryOn({ selectedImageSrc, inputSource = "webcam", partMaskSrc = null, onClose }: {
+  selectedImageSrc?: string; inputSource?: "webcam" | "photo"; partMaskSrc?: string | null; onClose?: () => void;
+}) {
+  const [source, setSource] = useState<Source>(inputSource);
+  const [kind, setKind] = useState<GarmentKind>("top");
+  const [garment, setGarment] = useState<Asset | null>(null);
+  const garmentSrc = garment?.src ?? selectedImageSrc ?? null;
+  const [localMask, setLocalMask] = useState<{ garment: string; src: string } | null>(null);
+  const maskSrc = localMask?.garment === garmentSrc ? localMask.src : garment ? null : partMaskSrc;
+  const [editing, setEditing] = useState(false);
+  const [prepared, setPrepared] = useState<(PreparedGarment & { preview: string }) | null>(null);
+  const [profile, setProfile] = useState<GarmentProfile | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [prepareEpoch, setPrepareEpoch] = useState(0);
+  const [removeBackground, setRemoveBackground] = useState(true);
+  const [photo, setPhoto] = useState<{ image: HTMLImageElement; name: string } | null>(null);
+  const [clip, setClip] = useState<Asset | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [size, setSize] = useState({ width: 640, height: 480 });
+  const [error, setError] = useState<string | null>(null);
+  const [garmentError, setGarmentError] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [status, setStatus] = useState("Choose a garment and a person source to begin.");
+  const [lastFrame, setLastFrame] = useState<BodyFrame | null>(null);
+  const [manualFrame, setManualFrame] = useState<BodyFrame | null>(null);
+  const [trackingEpoch, setTrackingEpoch] = useState(0);
+  const [rendererEpoch, setRendererEpoch] = useState(0);
+  const [resolution, setResolution] = useState(384);
+  const [settings, setSettings] = useState<FitSettings>(DEFAULT_FIT);
+  const [mirror, setMirror] = useState(inputSource === "webcam");
+  const [grid, setGrid] = useState(false);
+  const [points, setPoints] = useState(false);
+  const [occlusion, setOcclusion] = useState(true);
+  const [cleanup, setCleanup] = useState(false);
+  const [latency, setLatency] = useState<number | null>(null);
+  const [backend, setBackend] = useState<"CPU" | "GPU" | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const mountRef = useRef<HTMLDivElement>(null);
+  const foregroundRef = useRef<HTMLCanvasElement>(null);
+  const debugRef = useRef<HTMLCanvasElement>(null);
+  const rendererRef = useRef<GarmentMeshRenderer | null>(null);
+  const bodyRef = useRef<BodyFrame | null>(null);
+  const expiryRef = useRef(0);
+  const settingsRef = useRef(settings);
+  const streamRef = useRef<MediaStream | null>(null);
+  const cameraRequestRef = useRef(0);
+  const photoRequestRef = useRef(0);
+  const jsonRequestRef = useRef(0);
+  const mediaRevisionRef = useRef(0);
+  const urlsRef = useRef(new Set<string>());
+  const latestSourceRef = useRef(source);
+
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
+  useEffect(() => {
+    latestSourceRef.current = source;
+    cameraRequestRef.current++;
+    if (source !== "webcam") {
+      streamRef.current?.getTracks().forEach((track) => track.stop()); streamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      setCameraActive(false); setCameraStarting(false);
+    }
+    jsonRequestRef.current++;
+    setManualFrame(null); setError(null); setLastFrame(null); bodyRef.current = null; rendererRef.current?.clear();
+    clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
+  }, [source]);
+
+  useEffect(() => {
+    const urls = urlsRef.current;
+    const requestCounters = [cameraRequestRef, photoRequestRef, jsonRequestRef];
+    return () => {
+      requestCounters.forEach((counter) => counter.current++);
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      urls.forEach((url) => URL.revokeObjectURL(url)); urls.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const mount = mountRef.current;
+    if (!mount) return;
+    let renderer: GarmentMeshRenderer;
+    try { renderer = new GarmentMeshRenderer(mount); setRenderError(null); }
+    catch { setRenderError("Three.js could not start WebGL. Enable browser hardware acceleration, then retry the renderer."); return; }
+    rendererRef.current = renderer;
+    const lost = (event: Event) => { event.preventDefault(); renderer.clear(); setRenderError("The graphics context was lost. Retry the renderer."); };
+    renderer.canvas.addEventListener("webglcontextlost", lost);
+    let raf = 0;
+    const draw = (time: number) => { renderer.tick(time); if (time > expiryRef.current) { clearCanvas(foregroundRef.current); clearCanvas(debugRef.current); } raf = requestAnimationFrame(draw); };
+    raf = requestAnimationFrame(draw);
+    return () => { cancelAnimationFrame(raf); renderer.canvas.removeEventListener("webglcontextlost", lost); renderer.dispose(); if (rendererRef.current === renderer) rendererRef.current = null; };
+  }, [rendererEpoch]);
+
+  useEffect(() => { rendererRef.current?.resize(Math.min(960, size.width), Math.round(Math.min(960, size.width) * size.height / size.width)); }, [size, rendererEpoch]);
+  useEffect(() => { if (rendererRef.current) rendererRef.current.wireframe = grid; }, [grid, rendererEpoch]);
+  useEffect(() => {
+    if (!garmentSrc) return;
+    const controller = new AbortController();
+    jsonRequestRef.current++; // A pending JSON read must not calibrate a replacement garment/category/mask.
+    setPreparing(true); setGarmentError(null); setPrepared(null); setProfile(null); rendererRef.current?.clear();
+    void prepareGarmentAsset(garmentSrc, maskSrc, kind, removeBackground, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      const checked = readGarmentProfile(result.profile);
+      const canvas = document.createElement("canvas"); canvas.width = checked.image.width; canvas.height = checked.image.height;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Could not create the cutout preview.");
+      const pixels = context.createImageData(canvas.width, canvas.height); pixels.data.set(result.rgba); context.putImageData(pixels, 0, 0);
+      setPrepared({ ...result, preview: canvas.toDataURL("image/png") }); setProfile(checked);
+      setSettings((previous) => ({ ...previous, hemTarget: defaultHem(kind) }));
+    }).catch((reason) => { if (!controller.signal.aborted) setGarmentError(reason instanceof Error ? reason.message : "Garment preparation failed."); })
+      .finally(() => { if (!controller.signal.aborted) setPreparing(false); });
+    return () => controller.abort();
+  }, [garmentSrc, maskSrc, kind, removeBackground, prepareEpoch]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (renderer && prepared && profile) {
+      renderer.setGarment(profile, prepared.rgba, prepared.parts);
+      if (bodyRef.current) setStatus(renderer.setBody(bodyRef.current, settingsRef.current, expiryRef.current));
+    }
+  }, [prepared, profile, rendererEpoch]); // Settings have their own effect; they must not rebuild textures.
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (renderer && bodyRef.current) setStatus(renderer.setBody(bodyRef.current, settings, expiryRef.current));
+  }, [settings]);
+
+  useEffect(() => {
+    bodyRef.current = null; setLastFrame(null); setLatency(null); setBackend(null); rendererRef.current?.clear();
+    clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
+    const media = source === "photo" ? photo?.image : videoRef.current;
+    if (!media || (source === "webcam" && !cameraActive) || (source === "video" && !clip)) {
+      setStatus(source === "webcam" ? "Start the camera when you are ready." : source === "photo" ? "Upload a person photo." : "Upload a video, then press Play.");
+      return;
+    }
+    if (source === "photo" && manualFrame) {
+      bodyRef.current = manualFrame; expiryRef.current = Infinity; setLastFrame(manualFrame);
+      setStatus(rendererRef.current?.setBody(manualFrame, settingsRef.current, Infinity) ?? "Body JSON loaded.");
+      return;
+    }
+    let alive = true, failed = false, received = false, raf = 0, lastCapture = -Infinity, lastVideoTime = -1, photoDone = false;
+    let lastSubmittedRevision = mediaRevisionRef.current;
+    let tracker: BodyTracker;
+    try { tracker = new BodyTracker(); }
+    catch { setError("This browser could not create the tracking worker. Use a current browser with WebAssembly support."); return; }
+    const capture = document.createElement("canvas"), ctx = capture.getContext("2d", { willReadFrequently: true });
+    if (!ctx) { tracker.dispose(); setError("A 2D canvas is required for camera tracking."); return; }
+    const run = (now: number) => {
+      raf = requestAnimationFrame(run);
+      if (!alive || failed || document.hidden || tracker.busy || now - lastCapture < 120 || photoDone) return;
+      let width: number, height: number;
+      if (media instanceof HTMLVideoElement) {
+        if (media.readyState < 2 || media.seeking || !media.videoWidth) return;
+        if (source === "video" && media.paused && media.currentTime === lastVideoTime) return;
+        if (source === "video" && media.currentTime + 0.01 < lastVideoTime) mediaRevisionRef.current++;
+        width = media.videoWidth; height = media.videoHeight; lastVideoTime = media.currentTime;
+      } else { width = media.naturalWidth; height = media.naturalHeight; }
+      const ratio = Math.min(1, resolution / Math.max(width, height));
+      capture.width = Math.max(1, Math.round(width * ratio)); capture.height = Math.max(1, Math.round(height * ratio));
+      try {
+        ctx.drawImage(media, 0, 0, capture.width, capture.height);
+        const revision = mediaRevisionRef.current;
+        const request = tracker.analyze(ctx.getImageData(0, 0, capture.width, capture.height), now, revision !== lastSubmittedRevision);
+        if (!request) return;
+        lastSubmittedRevision = revision;
+        lastCapture = now;
+        if (source === "photo") photoDone = true;
+        if (!received) setStatus("Tracking body landmarks…");
+        void request.then((result) => {
+          if (!alive || revision !== mediaRevisionRef.current) return;
+          setError(null); setLatency(result.elapsedMs); setBackend(result.backend);
+          const paused = source === "photo" || (source === "video" && videoRef.current?.paused);
+          const expiry = paused ? Infinity : result.frame.timestampMs + Math.min(2000, Math.max(900, result.elapsedMs * 2 + 200));
+          if (!paused && performance.now() > expiry) { rendererRef.current?.clear(); setStatus("Models loaded. Waiting for a fresh video frame…"); return; }
+          received = true;
+          bodyRef.current = result.frame; expiryRef.current = expiry; setLastFrame(result.frame);
+          const message = rendererRef.current?.setBody(result.frame, settingsRef.current, expiry) ?? "Waiting for the renderer.";
+          setStatus(message);
+          const canvas = foregroundRef.current, context = canvas?.getContext("2d");
+          if (canvas && context) {
+            canvas.width = result.frame.image.width; canvas.height = result.frame.image.height;
+            if (rendererRef.current?.hasFit) {
+              const pixels = context.createImageData(canvas.width, canvas.height); pixels.data.set(result.foreground); context.putImageData(pixels, 0, 0);
+            } else context.clearRect(0, 0, canvas.width, canvas.height);
+          }
+        }).catch((reason) => {
+          if (!alive) return;
+          failed = true; rendererRef.current?.clear(); clearCanvas(foregroundRef.current); clearCanvas(debugRef.current);
+          setError(reason instanceof Error ? reason.message : "Tracking failed."); setStatus("Tracking stopped. Select Retry tracking.");
+        });
+      } catch (reason) {
+        failed = true; setError(reason instanceof Error ? reason.message : "Could not read the source frame."); rendererRef.current?.clear();
+      }
+    };
+    setStatus("Loading persistent body-tracking models…");
+    raf = requestAnimationFrame(run);
+    return () => { alive = false; cancelAnimationFrame(raf); tracker.dispose(); };
+  }, [source, photo, clip, cameraActive, resolution, trackingEpoch, manualFrame]);
+
+  useEffect(() => {
+    const canvas = debugRef.current, ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    clearCanvas(canvas);
+    if (!lastFrame || !points) return;
+    canvas.width = lastFrame.image.width; canvas.height = lastFrame.image.height;
+    ctx.strokeStyle = "#fb923c"; ctx.lineWidth = 2; ctx.fillStyle = "#15803d";
+    for (const [a, b] of [[11,12],[11,23],[12,24],[23,24],[11,13],[13,15],[12,14],[14,16],[23,25],[25,27],[24,26],[26,28]]) {
+      const p = lastFrame.pose[a], q = lastFrame.pose[b];
+      if (!p || !q || (p.visibility ?? 0) < 0.5 || (q.visibility ?? 0) < 0.5) continue;
+      ctx.beginPath(); ctx.moveTo(p.x * canvas.width, p.y * canvas.height); ctx.lineTo(q.x * canvas.width, q.y * canvas.height); ctx.stroke();
+    }
+    for (const p of lastFrame.pose) if ((p.visibility ?? 0) >= 0.5) { ctx.beginPath(); ctx.arc(p.x * canvas.width, p.y * canvas.height, 3, 0, Math.PI * 2); ctx.fill(); }
+  }, [lastFrame, points]);
+
+  const stopCamera = () => {
+    cameraRequestRef.current++; streamRef.current?.getTracks().forEach((track) => track.stop()); streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCameraActive(false); setCameraStarting(false); rendererRef.current?.clear(); clearCanvas(foregroundRef.current);
+  };
+  const startCamera = async () => {
+    stopCamera();
+    if (!navigator.mediaDevices?.getUserMedia) { setError("Camera access requires HTTPS or localhost and a browser that supports getUserMedia."); return; }
+    const request = ++cameraRequestRef.current;
+    setCameraStarting(true); setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } });
+      if (request !== cameraRequestRef.current || latestSourceRef.current !== "webcam") { stream.getTracks().forEach((track) => track.stop()); return; }
+      streamRef.current = stream;
+      const video = videoRef.current;
+      if (!video) { stream.getTracks().forEach((track) => track.stop()); return; }
+      video.srcObject = stream; await video.play();
+      if (request !== cameraRequestRef.current) return;
+      stream.getVideoTracks().forEach((track) => track.addEventListener("ended", () => { if (request === cameraRequestRef.current) { stopCamera(); setError("Camera disconnected. Select Start camera to reconnect."); } }, { once: true }));
+      setSize({ width: video.videoWidth || 640, height: video.videoHeight || 480 }); setCameraActive(true);
+    } catch (reason) {
+      if (request === cameraRequestRef.current) { stopCamera(); setError(reason instanceof Error ? `Camera: ${reason.message}` : "Camera could not start. Check browser permission."); }
+    } finally { if (request === cameraRequestRef.current) setCameraStarting(false); }
+  };
+
+  const pickImage = async (file: File, target: "person" | "garment") => {
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 20 * 1024 * 1024) { setError("Choose a PNG, JPEG or WebP smaller than 20 MB."); return; }
+    const url = URL.createObjectURL(file); urlsRef.current.add(url);
+    setError(null);
+    if (target === "garment") { setGarment({ src: url, name: file.name }); setLocalMask(null); return; }
+    const request = ++photoRequestRef.current;
+    jsonRequestRef.current++; setManualFrame(null); setLastFrame(null); bodyRef.current = null; rendererRef.current?.clear();
+    try {
+      const image = await loadImage(url);
+      if (request !== photoRequestRef.current) return;
+      setPhoto({ image, name: file.name }); setSize({ width: image.naturalWidth, height: image.naturalHeight });
+    } catch (reason) { if (request === photoRequestRef.current) setError(reason instanceof Error ? reason.message : "Photo could not load."); }
+  };
+  const pickVideo = (file: File) => {
+    if ((!file.type.startsWith("video/") && !/\.(mp4|webm|mov)$/i.test(file.name)) || file.size > 200 * 1024 * 1024) { setError("Choose a browser-playable video smaller than 200 MB (MP4 or WebM recommended)."); return; }
+    const url = URL.createObjectURL(file); urlsRef.current.add(url); setClip({ src: url, name: file.name }); setError(null);
+  };
+  const importJson = async (file: File, target: "body" | "garment") => {
+    const request = ++jsonRequestRef.current;
+    try {
+      if (file.size > 2 * 1024 * 1024) throw new Error("Choose a JSON file smaller than 2 MB.");
+      const value: unknown = JSON.parse(await file.text());
+      if (request !== jsonRequestRef.current) return;
+      if (target === "body") {
+        if (source !== "photo" || !photo) throw new Error("Load the matching person photo before importing body JSON.");
+        const frame = readBodyJson(value);
+        if (!sameAspect(photo.image.naturalWidth, photo.image.naturalHeight, frame.image)) throw new Error("Body JSON proportions do not match this person photo.");
+        setManualFrame(frame);
+      } else {
+        if (!prepared) throw new Error("Prepare the matching garment before importing its JSON.");
+        const next = readGarmentProfile(value);
+        if (next.kind !== kind || !sameAspect(prepared.profile.image.width, prepared.profile.image.height, next.image)) throw new Error("Garment JSON category or proportions differ. Select the matching garment and category first.");
+        setProfile({ ...next, image: prepared.profile.image });
+      }
+      setError(null);
+    } catch (reason) { if (request === jsonRequestRef.current) setError(reason instanceof Error ? reason.message : "Invalid JSON."); }
+  };
+  const fileChange = (fn: (file: File) => void) => (event: ChangeEvent<HTMLInputElement>) => { const file = event.target.files?.[0]; event.target.value = ""; if (file) fn(file); };
+  const input = "block max-w-full rounded border border-stone-300 bg-white p-2 text-sm";
+  const update = (key: keyof FitSettings, value: number | HemTarget) => setSettings((previous) => ({ ...previous, [key]: value }));
+
+  return (
+    <section aria-label="OpenCV and Three.js garment fitting" className="mx-auto w-full max-w-5xl space-y-4 text-stone-900">
+      <div className="rounded-xl border border-stone-300 bg-stone-50 p-4">
+        <h2 className="text-xl font-semibold">Live garment fitting</h2>
+        <p className="my-2 text-sm">Prepare the garment once, choose a camera, photo or video, then check the body points and fit. This is a 2D fitting preview; frontal poses and clear cutouts work best.</p>
+        <div className="flex flex-wrap items-end gap-4">
+          <label>Person source<select aria-label="Person source" className={input} value={source} onChange={(event) => { photoRequestRef.current++; setSource(event.target.value as Source); }}>
+            <option value="webcam">Live camera</option><option value="photo">Photo</option><option value="video">Video file</option>
+          </select></label>
+          <label>Garment category<select aria-label="Garment category" className={input} value={kind} onChange={(event) => setKind(event.target.value as GarmentKind)}>
+            <option value="top">Top / shirt / jacket</option><option value="dress">Dress / long coat</option><option value="skirt">Skirt</option><option value="pants">Trousers / shorts</option>
+          </select></label>
+          <label>Choose garment<input aria-label="Choose garment" className={input} type="file" accept={imageTypes} onChange={fileChange((file) => void pickImage(file, "garment"))} /></label>
+        </div>
+        <p className="my-2 text-sm">{garment?.name ?? (selectedImageSrc ? "Using the selected Studio garment." : "No garment loaded.")}</p>
+        <div className="flex flex-wrap items-center gap-3">
+          <button className={action} type="button" disabled={!garmentSrc} onClick={() => setEditing(true)}>Edit garment regions</button>
+          <label><input type="checkbox" checked={removeBackground} onChange={(event) => setRemoveBackground(event.target.checked)} /> Remove opaque background</label>
+          <button className={action} type="button" disabled={!garmentSrc || preparing} onClick={() => setPrepareEpoch((n) => n + 1)}>Reprocess garment</button>
+        </div>
+        <label className="mt-3 block text-sm">Import saved region mask (optional PNG)<input aria-label="Import region mask" className={input} type="file" accept="image/png" disabled={!garmentSrc} onChange={fileChange((file) => {
+          if (file.type !== "image/png" || file.size > 20 * 1024 * 1024) { setGarmentError("Choose a region-mask PNG smaller than 20 MB."); return; }
+          const url = URL.createObjectURL(file); urlsRef.current.add(url); if (garmentSrc) setLocalMask({ garment: garmentSrc, src: url });
+        })} /></label>
+        {preparing && <p role="status" className="mt-2">OpenCV is preparing the cutout and garment geometry…</p>}
+        {garmentError && <p role="alert" className="mt-2 text-red-800">{garmentError}</p>}
+        {prepared?.warnings.map((warning) => <p key={warning} className="mt-2 text-sm text-stone-700">{warning}</p>)}
+      </div>
+
+      <div className="flex flex-wrap items-end gap-3">
+        {source === "webcam" && <><button className={primary} type="button" disabled={cameraStarting || cameraActive} onClick={() => void startCamera()}>{cameraStarting ? "Requesting camera…" : "Start camera"}</button>
+          <button className={action} type="button" disabled={!cameraActive && !cameraStarting} onClick={stopCamera}>Stop camera</button></>}
+        {source === "photo" && <label>Choose person photo<input aria-label="Choose person photo" className={input} type="file" accept={imageTypes} onChange={fileChange((file) => void pickImage(file, "person"))} /></label>}
+        {source === "video" && <label>Choose person video<input aria-label="Choose person video" className={input} type="file" accept="video/*" onChange={fileChange(pickVideo)} /></label>}
+        <button className={action} type="button" onClick={() => { setManualFrame(null); setError(null); setTrackingEpoch((n) => n + 1); }}>Retry tracking</button>
+        <label>Analysis size<select aria-label="Analysis size" className={input} value={resolution} onChange={(event) => setResolution(Number(event.target.value))}>
+          <option value={256}>256px · faster</option><option value={384}>384px · balanced</option><option value={640}>640px · more detail</option>
+        </select></label>
+      </div>
+      {(photo?.name && source === "photo") && <p>{photo.name}</p>}{(clip?.name && source === "video") && <p>{clip.name} · Press Play using the video controls.</p>}
+      {error && <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-red-900">{error}</p>}
+      {renderError && <div role="alert" className="rounded-lg border border-red-300 p-3"><p>{renderError}</p><button className={action} onClick={() => setRendererEpoch((n) => n + 1)}>Retry renderer</button></div>}
+      <p role="status" aria-live="polite" className="rounded-lg bg-stone-100 p-3">{status}{latency !== null && ` · ${backend ?? "Body"} analysis ${Math.round(latency)}ms/frame (mesh rendering runs independently).`}</p>
+
+      <div className="relative mx-auto w-full overflow-hidden rounded-xl bg-stone-200" style={{ maxWidth: 960, aspectRatio: `${size.width}/${size.height}` }}>
+        <div className="absolute inset-0" style={{ transform: mirror ? "scaleX(-1)" : undefined }}>
+          {source === "photo" && photo && <img alt="Person photo used for fitting" src={photo.image.src} className="absolute inset-0 h-full w-full" />}
+          <video ref={videoRef} muted={source === "webcam"} playsInline controls={source === "video"} loop={source === "video"} src={source === "video" ? clip?.src : undefined}
+            aria-label={source === "webcam" ? "Live camera feed" : "Uploaded person video"}
+            style={{ position: "absolute", inset: 0, width: "100%", height: "100%", display: source === "photo" ? "none" : "block" }}
+            onLoadedMetadata={(event) => { const v = event.currentTarget; if (v.videoWidth) setSize({ width: v.videoWidth, height: v.videoHeight }); }}
+            onResize={(event) => { const v = event.currentTarget; if (v.videoWidth) { setSize({ width: v.videoWidth, height: v.videoHeight }); mediaRevisionRef.current++; rendererRef.current?.clear(); } }}
+            onSeeking={() => { if (source === "video") { mediaRevisionRef.current++; bodyRef.current = null; setLastFrame(null); rendererRef.current?.clear(); clearCanvas(foregroundRef.current); clearCanvas(debugRef.current); } }}
+            onPause={() => { if (source === "video" && bodyRef.current) { expiryRef.current = Infinity; rendererRef.current?.setBody(bodyRef.current, settingsRef.current, Infinity); } }}
+            onError={() => { if (source === "video") setError("This video could not be decoded. Try an MP4/H.264 or WebM file supported by your browser."); }} />
+          {source === "photo" && photo && cleanup && <PhotoTryOnLayer photo={photo.image} kind="shirtCleanup" />}
+          <div ref={mountRef} data-testid="live-garment-mesh" className="pointer-events-none absolute inset-0 z-[2]" />
+          <canvas ref={foregroundRef} aria-hidden="true" className="pointer-events-none absolute inset-0 z-[3] h-full w-full" style={{ display: occlusion ? "block" : "none" }} />
+          <canvas ref={debugRef} aria-hidden="true" className="pointer-events-none absolute inset-0 z-[4] h-full w-full" style={{ display: points ? "block" : "none" }} />
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-4">
+        <label><input type="checkbox" checked={mirror} onChange={(event) => setMirror(event.target.checked)} /> Mirror whole preview</label>
+        <label><input type="checkbox" checked={points} onChange={(event) => setPoints(event.target.checked)} /> Show body points</label>
+        <label><input type="checkbox" checked={grid} onChange={(event) => setGrid(event.target.checked)} /> Show mesh</label>
+        <label><input type="checkbox" checked={occlusion} onChange={(event) => setOcclusion(event.target.checked)} /> Keep visible hands and face in front</label>
+        {source === "photo" && <label><input type="checkbox" checked={cleanup} onChange={(event) => setCleanup(event.target.checked)} /> Experimental original-shirt cleanup</label>}
+      </div>
+      {source === "video" && <p className="text-sm">Turn off mirroring to use the video controls normally. Seeking and looping reset the tracker so old landmarks cannot attach to a new frame.</p>}
+      <fieldset className="grid gap-3 rounded-xl border border-stone-300 p-4 sm:grid-cols-2" disabled={!profile}>
+        <legend className="px-2 font-semibold">Fit adjustments</legend>
+        {([['scale', 'Overall size', 0.5, 1.7], ['length', 'Garment length', 0.5, 1.7], ['ease', 'Width / ease', 0.8, 1.6], ['offsetX', 'Horizontal offset', -0.3, 0.3], ['offsetY', 'Vertical offset', -0.3, 0.3]] as const).map(([key, label, min, max]) => <label key={key}>{label}: {settings[key].toFixed(2)}<input className="block w-full" type="range" min={min} max={max} step={0.01} value={settings[key]} onChange={(event) => update(key, Number(event.target.value))} /></label>)}
+        <label>Hem target<select aria-label="Hem target" className={input} value={settings.hemTarget} onChange={(event) => update("hemTarget", event.target.value as HemTarget)}><option value="hip">Hips / top length</option><option value="knee">Knees</option><option value="ankle">Ankles</option></select></label>
+        <button className={action} type="button" onClick={() => setSettings({ ...DEFAULT_FIT, hemTarget: defaultHem(kind) })}>Reset fit adjustments</button>
+      </fieldset>
+      {profile && prepared && <GarmentAnchorEditor profile={profile} preview={prepared.preview} onChange={setProfile} />}
+      <details className="rounded-xl border border-stone-300 p-4"><summary className="cursor-pointer font-semibold">Landmark JSON import / export</summary>
+        <p className="my-2 text-sm">The worker sends versioned body-frame JSON directly to the mesh. Downloads preserve the same unmirrored coordinates. Import only JSON from the matching photo/garment and crop.</p>
+        <div className="flex flex-wrap gap-3"><button className={action} disabled={!lastFrame} onClick={() => lastFrame && downloadJson(lastFrame, "body-frame.json")}>Download body JSON</button><button className={action} disabled={!profile} onClick={() => profile && downloadJson(profile, "garment-anchors.json")}>Download garment JSON</button>
+          <button className={action} disabled={!prepared} onClick={() => prepared && downloadPixels(prepared.parts, prepared.profile.image.width, prepared.profile.image.height, "garment-regions.png")}>Download region mask</button>
+          <button className={action} disabled={!prepared} onClick={() => prepared && downloadPixels(prepared.rgba, prepared.profile.image.width, prepared.profile.image.height, "garment-cutout.png")}>Download cutout PNG</button>
+        </div>
+        <label className="my-3 block">Import body JSON (photo only)<input aria-label="Import body JSON" className={input} type="file" accept=".json,application/json" disabled={source !== "photo" || !photo} onChange={fileChange((file) => void importJson(file, "body"))} /></label>
+        <label className="my-3 block">Import garment JSON<input aria-label="Import garment JSON" className={input} type="file" accept=".json,application/json" disabled={!prepared} onChange={fileChange((file) => void importJson(file, "garment"))} /></label>
+      </details>
+      <p className="text-sm text-stone-700">One person at a time. Trousers require visible hips, knees and ankles. Hidden or low-confidence joints are not replaced by demo points. Loose, layered, side/back-view garments and fabric physics need further models; use this as a visual preview, not a sizing measurement.</p>
+      {onClose && <button className={action} onClick={onClose}>Close fitting</button>}
+      {editing && garmentSrc && <GarmentPartPainter imageSrc={garmentSrc} onSave={(src) => setLocalMask({ garment: garmentSrc, src })} onContinue={() => setEditing(false)} onClose={() => setEditing(false)} continueLabel="Use regions in live fitting" />}
+    </section>
+  );
+}

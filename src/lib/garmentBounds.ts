@@ -841,6 +841,11 @@ export async function extractGarmentShapeProfiles(maskDataUrl: string): Promise<
 /** Decode the editor's saved mask once for measurement and mesh sampling. */
 export async function measureGarmentMask(maskDataUrl: string): Promise<GarmentMeasurements> {
   const mask = await readGarmentMask(maskDataUrl);
+  return measureGarmentPixels(mask);
+}
+
+/** Shared with the OpenCV worker; no DOM or repeated PNG decoding required. */
+export function measureGarmentPixels(mask: GarmentMask): GarmentMeasurements {
   const torso = createTorsoMask(mask);
   const anchors = measureAnchors(torso, mask.width, mask.height);
   const bounds = measureBounds(mask);

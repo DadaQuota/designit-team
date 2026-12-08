@@ -5,6 +5,7 @@
 import React, { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
 import NecklaceTryOn from "./NecklaceTryOn";
+import LiveGarmentTryOn from "./LiveGarmentTryOn";
 import GarmentPartPainter from "./GarmentPartPainter";
 import ProcessingHourglass, { waitForPaint } from "./ProcessingHourglass";
 import AdSlot from "./AdSlot";
@@ -12811,7 +12812,13 @@ export function Studio({ onBack, designToOpen }: { onBack: () => void; designToO
                 >
                   {renderedWorkspaceImg ? (
                     <div className="w-full max-w-5xl mx-auto">
-                      <NecklaceTryOn
+                      {tryOnMode === "garment" ? <LiveGarmentTryOn
+                        key={`mesh-${renderedWorkspaceImg.length}-${renderedWorkspaceImg.slice(-64)}`}
+                        selectedImageSrc={renderedWorkspaceImg}
+                        inputSource={tryOnSource}
+                        partMaskSrc={garmentPartMask}
+                        onClose={() => { setShowTryOn(false); setRenderedWorkspaceImg(null); }}
+                      /> : <NecklaceTryOn
                         key={`${renderedWorkspaceImg.length}-${renderedWorkspaceImg.slice(-64)}`}
                         selectedImageSrc={renderedWorkspaceImg}
                         mode={tryOnMode}
@@ -12821,7 +12828,7 @@ export function Studio({ onBack, designToOpen }: { onBack: () => void; designToO
                           setShowTryOn(false);
                           setRenderedWorkspaceImg(null);
                         }}
-                      />
+                      />}
                     </div>
                   ) : (
                     <div className="text-xs text-slate-500 py-8 text-center">

@@ -1,5 +1,7 @@
 # DesignIt team development baseline
 
+Live garment fitting now uses OpenCV garment preparation, a versioned body/garment JSON contract and a persistent Three.js mesh. Open **http://localhost:3000/tryon** or Studio's garment camera/photo try-on. See [LIVE_TRYON.md](docs/LIVE_TRYON.md) for installation, supported garment families, calibration, video input, JSON exchange and accuracy limits. Run `npm run check:tryon` before sharing changes.
+
 The combined CV and Three.js photo try-on demo is at **http://localhost:3000/overlay-warp**.
 See [TRYON_DEMO.md](docs/TRYON_DEMO.md) for setup, the demo workflow, validation, and limitations.
 
